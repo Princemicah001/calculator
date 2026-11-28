@@ -24,17 +24,21 @@ import time
 import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
 PROTOCOL_VERSION = 1
 MAX_ENCRYPTED_PAYLOAD_BYTES = 65_536
+MAX_MEDIA_CATALOG_BYTES = 6 * 1024 * 1024
+MAX_MEDIA_BLOB_BYTES = 50 * 1024 * 1024
+MEDIA_TTL_MS = 24 * 3_600_000
 MAX_SYNC_BATCH_SIZE = 50
 PAIRING_TTL_MS = 300_000
 MAX_PAIRING_ATTEMPTS = 5
@@ -42,6 +46,7 @@ CREDENTIAL_TTL_MS = 90 * 86_400_000
 RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MINUTE", "120"))
 MAX_WS_PER_DEVICE = int(os.getenv("MAX_WS_PER_DEVICE", "2"))
 DB_PATH = os.getenv("PHONEBRIDGE_DB", "phonebridge_relay.db")
+MEDIA_DIR = Path(os.getenv("PHONEBRIDGE_MEDIA_DIR", "media_blobs"))
 
 
 def now_ms() -> int:
@@ -190,6 +195,31 @@ def init_db() -> None:
                 UNIQUE (relationship_id, event_id)
             );
 
+            CREATE TABLE IF NOT EXISTS reply_commands (
+                reply_id TEXT NOT NULL,
+                relationship_id TEXT NOT NULL REFERENCES device_relationships(relationship_id),
+                source_device_id TEXT NOT NULL,
+                destination_device_id TEXT NOT NULL,
+                sequence_number INTEGER NOT NULL,
+                protocol_version INTEGER NOT NULL DEFAULT 1,
+                key_epoch INTEGER NOT NULL DEFAULT 1,
+                payload_type TEXT NOT NULL,
+                ciphertext TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                authentication_tag TEXT NOT NULL,
+                ciphertext_hash TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                accepted_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('PENDING', 'DELIVERED', 'FAILED', 'EXPIRED')),
+                error_reason TEXT,
+                PRIMARY KEY (relationship_id, reply_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_reply_commands_pending
+                ON reply_commands(relationship_id, status, created_at);
+
             CREATE TABLE IF NOT EXISTS sync_metadata (
                 relationship_id TEXT PRIMARY KEY,
                 highest_accepted_sequence INTEGER NOT NULL DEFAULT 0,
@@ -274,12 +304,47 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_traffic_logs_ts
                 ON traffic_logs(timestamp DESC, id DESC);
+
+            CREATE TABLE IF NOT EXISTS remote_media_catalog (
+                relationship_id TEXT PRIMARY KEY REFERENCES device_relationships(relationship_id),
+                key_epoch INTEGER NOT NULL DEFAULT 1,
+                item_count INTEGER NOT NULL DEFAULT 0,
+                ciphertext TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                authentication_tag TEXT NOT NULL,
+                ciphertext_hash TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                refresh_requested_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS remote_media_requests (
+                relationship_id TEXT NOT NULL REFERENCES device_relationships(relationship_id),
+                media_id TEXT NOT NULL,
+                requested_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('PENDING', 'READY', 'FAILED')),
+                mime_type TEXT,
+                file_name TEXT,
+                nonce TEXT,
+                authentication_tag TEXT,
+                ciphertext_sha256 TEXT,
+                key_epoch INTEGER NOT NULL DEFAULT 1,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                error_reason TEXT,
+                blob_path TEXT,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (relationship_id, media_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_media_requests_pending
+                ON remote_media_requests(relationship_id, status, requested_at);
             """
         )
         monitor_cols = [
             ("monitor_title", "TEXT"),
             ("monitor_body", "TEXT"),
             ("monitor_source_package", "TEXT"),
+            ("monitor_source_app_name", "TEXT"),
             ("monitor_source_category", "TEXT"),
             ("monitor_captured_at", "INTEGER"),
             ("monitor_calendar_start_at", "INTEGER"),
@@ -333,12 +398,17 @@ class MonitorPayload(BaseModel):
     title: str = ""
     body: str = ""
     source_package: str = ""
+    source_app_name: str = ""
     source_category: str = "notification"
     captured_at_epoch_ms: int | None = None
     calendar_start_at_epoch_ms: int | None = None
     calendar_end_at_epoch_ms: int | None = None
     calendar_location: str | None = None
     priority: int = 0
+    call_number: str | None = None
+    call_contact_name: str | None = None
+    call_type: str | None = None
+    call_duration_seconds: int | None = None
 
 
 class EventEnvelope(BaseModel):
@@ -349,12 +419,20 @@ class EventEnvelope(BaseModel):
     key_epoch: int = 1
     created_at: int
     expires_at: int
-    payload_type: Literal["NOTIFICATION", "CALENDAR_EVENT", "HEARTBEAT_TEST"]
+    payload_type: Literal["NOTIFICATION", "CALENDAR_EVENT", "HEARTBEAT_TEST", "CALL_LOG", "REPLY_COMMAND"]
     ciphertext: str
     nonce: str
     authentication_tag: str
     ciphertext_hash: str
     monitor_payload: MonitorPayload | None = None
+
+
+class ReplyStatusUpdateRequest(BaseModel):
+    relationship_id: str
+    reply_id: str
+    status: Literal["DELIVERED", "FAILED"]
+    error_reason: str | None = None
+    updated_at: int | None = None
 
 
 class MonitorPasscodeRequest(BaseModel):
@@ -451,6 +529,26 @@ class DiscoveryPairDeclinePayload(BaseModel):
     device_id: str
 
 
+class MediaCatalogUploadRequest(BaseModel):
+    protocol_version: int = 1
+    relationship_id: str
+    key_epoch: int = 1
+    item_count: int = 0
+    ciphertext: str
+    nonce: str
+    authentication_tag: str
+    ciphertext_hash: str
+
+
+class MediaCatalogRefreshRequest(BaseModel):
+    relationship_id: str
+
+
+class MediaFetchRequestBody(BaseModel):
+    relationship_id: str
+    media_id: str
+
+
 # ---------------------------------------------------------------------------
 # Rate Limiter & WebSocket Hub
 # ---------------------------------------------------------------------------
@@ -477,30 +575,96 @@ class WebSocketHub:
     def __init__(self):
         # relationship_id -> list[(device_id, role, WebSocket)]
         self.rooms: dict[str, list[tuple[str, str, WebSocket]]] = defaultdict(list)
+        self.last_seen: dict[WebSocket, int] = {}
 
     def register(self, relationship_id: str, device_id: str, role: str, ws: WebSocket) -> bool:
         peers = self.rooms[relationship_id]
-        if sum(1 for d, _, _ in peers if d == device_id) >= MAX_WS_PER_DEVICE:
-            return False
+        same_device = [item for item in peers if item[0] == device_id]
+        while len(same_device) >= MAX_WS_PER_DEVICE:
+            oldest = same_device.pop(0)
+            peers.remove(oldest)
+            self.last_seen.pop(oldest[2], None)
+            asyncio.create_task(self._close_quietly(oldest[2], 1000, "Replaced by newer connection"))
         peers.append((device_id, role, ws))
+        self.last_seen[ws] = now_ms()
         return True
 
-    def unregister(self, relationship_id: str, ws: WebSocket) -> None:
+    def touch(self, ws: WebSocket) -> None:
+        self.last_seen[ws] = now_ms()
+
+    def unregister(self, relationship_id: str, ws: WebSocket) -> tuple[str, str] | None:
+        self.last_seen.pop(ws, None)
         peers = self.rooms.get(relationship_id)
         if not peers:
-            return
-        self.rooms[relationship_id] = [item for item in peers if item[2] is not ws]
-        if not self.rooms[relationship_id]:
+            return None
+        removed_info: tuple[str, str] | None = None
+        kept: list[tuple[str, str, WebSocket]] = []
+        for dev_id, role, sock in peers:
+            if sock is ws:
+                removed_info = (dev_id, role)
+            else:
+                kept.append((dev_id, role, sock))
+        if kept:
+            self.rooms[relationship_id] = kept
+        else:
             self.rooms.pop(relationship_id, None)
+        return removed_info
 
     def active_count(self) -> int:
         return sum(len(v) for v in self.rooms.values())
 
-    async def _safe_send(self, relationship_id: str, ws: WebSocket, frame: str) -> None:
+    def is_device_online(self, relationship_id: str, device_id: str) -> bool:
+        return any(d == device_id for d, _, _ in self.rooms.get(relationship_id, []))
+
+    def last_seen_for_device(self, relationship_id: str, device_id: str) -> int | None:
+        times = [self.last_seen.get(ws, 0) for d, _, ws in self.rooms.get(relationship_id, []) if d == device_id]
+        return max(times) if times else None
+
+    async def _close_quietly(self, ws: WebSocket, code: int = 1000, reason: str = "") -> None:
+        try:
+            await ws.close(code=code, reason=reason)
+        except Exception:
+            pass
+
+    async def _safe_send(self, relationship_id: str, ws: WebSocket, frame: str) -> bool:
         try:
             await ws.send_text(frame)
+            return True
         except Exception:
-            self.unregister(relationship_id, ws)
+            removed = self.unregister(relationship_id, ws)
+            if removed is not None:
+                dev_id, role = removed
+                if not self.is_device_online(relationship_id, dev_id):
+                    await self.broadcast_peer_status(relationship_id, peer_role=role, peer_online=False)
+                await monitor_hub.broadcast({"type": "DEVICE_UPDATE", "timestamp": now_ms()})
+            return False
+
+    async def broadcast_peer_status(self, relationship_id: str, peer_role: str, peer_online: bool) -> None:
+        target_role = "PRIMARY" if peer_role == "SECONDARY" else "SECONDARY"
+        frame = json.dumps(
+            {
+                "type": "PEER_STATUS",
+                "relationship_id": relationship_id,
+                "peer_role": peer_role,
+                "peer_online": peer_online,
+                "timestamp": now_ms(),
+            }
+        )
+        for _, role, ws in list(self.rooms.get(relationship_id, [])):
+            if role == target_role:
+                await self._safe_send(relationship_id, ws, frame)
+
+    async def send_peer_status_to_socket(self, relationship_id: str, ws: WebSocket, peer_role: str, peer_online: bool) -> None:
+        frame = json.dumps(
+            {
+                "type": "PEER_STATUS",
+                "relationship_id": relationship_id,
+                "peer_role": peer_role,
+                "peer_online": peer_online,
+                "timestamp": now_ms(),
+            }
+        )
+        await self._safe_send(relationship_id, ws, frame)
 
     async def push_event_to_secondary(self, relationship_id: str, envelope: dict[str, Any]) -> None:
         frame = json.dumps(
@@ -531,8 +695,63 @@ class WebSocketHub:
             if role == "PRIMARY":
                 await self._safe_send(relationship_id, ws, frame)
 
+    async def push_reply_command_to_primary(self, relationship_id: str, envelope: dict[str, Any]) -> None:
+        frame = json.dumps(
+            {
+                "type": "REPLY_COMMAND",
+                "relationship_id": relationship_id,
+                "event_id": envelope["event_id"],
+                "envelope": envelope,
+                "timestamp": now_ms(),
+            }
+        )
+        for _, role, ws in list(self.rooms.get(relationship_id, [])):
+            if role == "PRIMARY":
+                await self._safe_send(relationship_id, ws, frame)
+
+    async def push_reply_status_to_secondary(
+        self,
+        relationship_id: str,
+        reply_id: str,
+        status: str,
+        error_reason: str | None = None,
+    ) -> None:
+        frame = json.dumps(
+            {
+                "type": "REPLY_STATUS",
+                "relationship_id": relationship_id,
+                "event_id": reply_id,
+                "status": status,
+                "error_reason": error_reason,
+                "timestamp": now_ms(),
+            }
+        )
+        for _, role, ws in list(self.rooms.get(relationship_id, [])):
+            if role == "SECONDARY":
+                await self._safe_send(relationship_id, ws, frame)
+
+    async def push_media_frame_to_role(
+        self,
+        relationship_id: str,
+        target_role: str,
+        frame_type: str,
+        event_id: str | None = None,
+    ) -> None:
+        frame = json.dumps(
+            {
+                "type": frame_type,
+                "relationship_id": relationship_id,
+                "event_id": event_id,
+                "timestamp": now_ms(),
+            }
+        )
+        for _, role, ws in list(self.rooms.get(relationship_id, [])):
+            if role == target_role:
+                await self._safe_send(relationship_id, ws, frame)
+
     async def close_relationship(self, relationship_id: str) -> None:
         for _, _, ws in self.rooms.pop(relationship_id, []):
+            self.last_seen.pop(ws, None)
             try:
                 await ws.close(code=4403, reason="Relationship revoked")
             except Exception:
@@ -985,9 +1204,22 @@ def purge_expired_records() -> int:
         )
         cur = conn.execute("DELETE FROM encrypted_events WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM secondary_shared_events WHERE expires_at <= ?", (current,))
+        conn.execute("DELETE FROM reply_commands WHERE expires_at <= ?", (current,))
+        expired_blobs = conn.execute(
+            "SELECT blob_path FROM remote_media_requests WHERE expires_at <= ? AND blob_path IS NOT NULL",
+            (current,),
+        ).fetchall()
+        conn.execute("DELETE FROM remote_media_requests WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM pairing_sessions WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM discovery_pair_requests WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM auth_nonces WHERE expires_at <= ?", (current,))
+        for row in expired_blobs:
+            bp = row["blob_path"] if isinstance(row, sqlite3.Row) else row[0]
+            if bp:
+                try:
+                    Path(bp).unlink(missing_ok=True)
+                except Exception:
+                    pass
         return cur.rowcount
 
 
@@ -1107,6 +1339,7 @@ async def initiate_pairing(request: Request):
             VALUES (?, ?, 'PRIMARY', ?, ?, NULL)
             ON CONFLICT(device_id) DO UPDATE SET
                 device_name=excluded.device_name,
+                role='PRIMARY',
                 identity_public_key=excluded.identity_public_key,
                 revoked_at=NULL
             """,
@@ -1183,6 +1416,7 @@ async def complete_pairing(request: Request):
             VALUES (?, ?, 'SECONDARY', ?, ?, NULL)
             ON CONFLICT(device_id) DO UPDATE SET
                 device_name=excluded.device_name,
+                role='SECONDARY',
                 identity_public_key=excluded.identity_public_key,
                 revoked_at=NULL
             """,
@@ -1318,6 +1552,7 @@ async def submit_event(request: Request):
     mp_title = mp.title[:256] if mp else None
     mp_body = mp.body[:4096] if mp else None
     mp_pkg = mp.source_package[:128] if mp else None
+    mp_app_name = mp.source_app_name[:80] if (mp and mp.source_app_name) else None
     mp_cat = mp.source_category[:64] if mp else None
     mp_cap = mp.captured_at_epoch_ms if mp else None
     mp_cal_start = mp.calendar_start_at_epoch_ms if mp else None
@@ -1368,10 +1603,10 @@ async def submit_event(request: Request):
                     sequence_number, protocol_version, key_epoch, payload_type,
                     ciphertext, nonce, authentication_tag, ciphertext_hash,
                     created_at, expires_at, accepted_at, status,
-                    monitor_title, monitor_body, monitor_source_package, monitor_source_category,
+                    monitor_title, monitor_body, monitor_source_package, monitor_source_app_name, monitor_source_category,
                     monitor_captured_at, monitor_calendar_start_at, monitor_calendar_end_at,
                     monitor_calendar_location, monitor_priority
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SERVER_ACCEPTED', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SERVER_ACCEPTED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     env.event_id,
@@ -1392,6 +1627,7 @@ async def submit_event(request: Request):
                     mp_title,
                     mp_body,
                     mp_pkg,
+                    mp_app_name,
                     mp_cat,
                     mp_cap,
                     mp_cal_start,
@@ -1431,10 +1667,10 @@ async def submit_event(request: Request):
                     protocol_version, key_epoch, payload_type,
                     ciphertext, nonce, authentication_tag, ciphertext_hash,
                     created_at, expires_at, accepted_at,
-                    monitor_title, monitor_body, monitor_source_package, monitor_source_category,
+                    monitor_title, monitor_body, monitor_source_package, monitor_source_app_name, monitor_source_category,
                     monitor_captured_at, monitor_calendar_start_at, monitor_calendar_end_at,
                     monitor_calendar_location, monitor_priority
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     env.event_id,
@@ -1454,6 +1690,7 @@ async def submit_event(request: Request):
                     mp_title,
                     mp_body,
                     mp_pkg,
+                    mp_app_name,
                     mp_cat,
                     mp_cap,
                     mp_cal_start,
@@ -1504,6 +1741,7 @@ async def submit_event(request: Request):
         "title": mp_title,
         "body": mp_body,
         "source_package": mp_pkg,
+        "source_app_name": mp_app_name,
         "source_category": mp_cat,
         "captured_at": mp_cap,
         "calendar_start_at": mp_cal_start,
@@ -1756,6 +1994,323 @@ async def acknowledge_events(request: Request):
     return {"acknowledged_event_ids": acked, "server_time": now_ms()}
 
 
+@app.get("/v1/events/receipts")
+async def get_delivery_receipts(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+    after_sequence: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=200),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/events/receipts", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    current = now_ms()
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+            (rel_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+        if rel["status"] != "ACTIVE":
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+        if device["device_id"] not in (rel["primary_device_id"], rel["secondary_device_id"]):
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Device is not part of this relationship")
+
+        rows = conn.execute(
+            """
+            SELECT event_id, sequence_number, received_at, ack_mac
+            FROM delivery_receipts
+            WHERE relationship_id = ? AND sequence_number > ?
+            ORDER BY sequence_number ASC
+            LIMIT ?
+            """,
+            (rel_id, after_sequence, limit),
+        ).fetchall()
+
+    return {
+        "relationship_id": rel_id,
+        "receipts": [
+            {
+                "event_id": r["event_id"],
+                "sequence_number": r["sequence_number"],
+                "received_at": r["received_at"],
+                "ack_mac": r["ack_mac"],
+            }
+            for r in rows
+        ],
+        "server_time": current,
+    }
+
+
+def _query_pending_replies(device_id: str, relationship_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    bounded = max(1, min(limit, MAX_SYNC_BATCH_SIZE))
+    current = now_ms()
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT primary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+            (relationship_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+        if rel["status"] != "ACTIVE":
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+        if rel["primary_device_id"] != device_id:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Primary may fetch pending replies")
+
+        rows = conn.execute(
+            """
+            SELECT reply_id, relationship_id, sequence_number, protocol_version, key_epoch,
+                   payload_type, ciphertext, nonce, authentication_tag, ciphertext_hash,
+                   created_at, expires_at
+            FROM reply_commands
+            WHERE relationship_id = ? AND status = 'PENDING' AND expires_at > ?
+            ORDER BY created_at ASC
+            LIMIT ?
+            """,
+            (relationship_id, current, bounded),
+        ).fetchall()
+
+    return [
+        {
+            "protocol_version": r["protocol_version"],
+            "event_id": r["reply_id"],
+            "relationship_id": r["relationship_id"],
+            "sequence_number": r["sequence_number"],
+            "key_epoch": r["key_epoch"],
+            "created_at": r["created_at"],
+            "expires_at": r["expires_at"],
+            "payload_type": r["payload_type"],
+            "ciphertext": r["ciphertext"],
+            "nonce": r["nonce"],
+            "authentication_tag": r["authentication_tag"],
+            "ciphertext_hash": r["ciphertext_hash"],
+        }
+        for r in rows
+    ]
+
+
+@app.post("/v1/replies")
+async def submit_reply_command(request: Request):
+    raw = await request.body()
+    device = authenticate_headers(dict(request.headers), "POST", "/v1/replies", raw)
+    if not rate_limiter.allow(f"dev:{device['device_id']}"):
+        raise RelayError(429, "RATE_LIMITED", "Device rate limit exceeded", 15)
+
+    env = EventEnvelope.model_validate_json(raw)
+    if env.protocol_version != PROTOCOL_VERSION:
+        raise RelayError(426, "UNSUPPORTED_PROTOCOL", "Unsupported protocol version")
+    if len(env.ciphertext.encode("utf-8")) > MAX_ENCRYPTED_PAYLOAD_BYTES * 2:
+        raise RelayError(413, "INVALID_PAYLOAD", "Ciphertext exceeds payload limit")
+
+    current = now_ms()
+    if current >= env.expires_at:
+        raise RelayError(410, "EXPIRED_EVENT", "Reply command already expired")
+
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+            (env.relationship_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+        if rel["status"] != "ACTIVE":
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+        if rel["secondary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may submit reply commands")
+
+        existing = conn.execute(
+            "SELECT accepted_at, status FROM reply_commands WHERE relationship_id = ? AND reply_id = ?",
+            (env.relationship_id, env.event_id),
+        ).fetchone()
+        if existing:
+            return {
+                "reply_id": env.event_id,
+                "relationship_id": env.relationship_id,
+                "status": existing["status"],
+                "accepted_at": existing["accepted_at"],
+            }
+
+        conn.execute(
+            """
+            INSERT INTO reply_commands (
+                reply_id, relationship_id, source_device_id, destination_device_id,
+                sequence_number, protocol_version, key_epoch, payload_type,
+                ciphertext, nonce, authentication_tag, ciphertext_hash,
+                created_at, expires_at, accepted_at, updated_at, status, error_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL)
+            """,
+            (
+                env.event_id,
+                env.relationship_id,
+                device["device_id"],
+                rel["primary_device_id"],
+                env.sequence_number,
+                env.protocol_version,
+                env.key_epoch,
+                env.payload_type,
+                env.ciphertext,
+                env.nonce,
+                env.authentication_tag,
+                env.ciphertext_hash,
+                env.created_at,
+                env.expires_at,
+                current,
+                current,
+            ),
+        )
+
+    wire_envelope = env.model_dump(exclude={"monitor_payload"})
+    await ws_hub.push_reply_command_to_primary(env.relationship_id, wire_envelope)
+
+    log = record_traffic_event(
+        direction="SECONDARY -> PRIMARY",
+        method_or_type="POST /v1/replies",
+        status="PENDING",
+        summary=f"Reply command queued (seq={env.sequence_number})",
+        device_id=device["device_id"],
+        device_role="SECONDARY",
+        relationship_id=env.relationship_id,
+        event_id=env.event_id,
+        sequence_number=env.sequence_number,
+        payload_type="REPLY_COMMAND",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+
+    return {
+        "reply_id": env.event_id,
+        "relationship_id": env.relationship_id,
+        "status": "PENDING",
+        "accepted_at": current,
+    }
+
+
+@app.get("/v1/replies/pending")
+async def get_pending_replies(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=50),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/replies/pending", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+    replies = _query_pending_replies(device["device_id"], rel_id, limit)
+    return {
+        "relationship_id": rel_id,
+        "replies": replies,
+        "server_time": now_ms(),
+    }
+
+
+@app.post("/v1/replies/status")
+async def update_reply_status(request: Request):
+    raw = await request.body()
+    device = authenticate_headers(dict(request.headers), "POST", "/v1/replies/status", raw)
+    req = ReplyStatusUpdateRequest.model_validate_json(raw)
+    current = now_ms()
+    updated_at = req.updated_at if (req.updated_at and req.updated_at > 0) else current
+    reason = req.error_reason[:240] if req.error_reason else None
+
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT primary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+            (req.relationship_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+        if rel["status"] != "ACTIVE":
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+        if rel["primary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Primary may update reply status")
+
+        cur = conn.execute(
+            """
+            UPDATE reply_commands
+            SET status = ?, error_reason = ?, updated_at = ?
+            WHERE relationship_id = ? AND reply_id = ?
+            """,
+            (req.status, reason, updated_at, req.relationship_id, req.reply_id),
+        )
+        updated = cur.rowcount > 0
+
+    if updated:
+        await ws_hub.push_reply_status_to_secondary(
+            req.relationship_id,
+            req.reply_id,
+            req.status,
+            reason,
+        )
+        log = record_traffic_event(
+            direction="PRIMARY -> SECONDARY",
+            method_or_type="POST /v1/replies/status",
+            status=req.status,
+            summary=f"Reply {req.reply_id[:8]} -> {req.status}" + (f" ({reason})" if reason else ""),
+            device_id=device["device_id"],
+            device_role="PRIMARY",
+            relationship_id=req.relationship_id,
+            event_id=req.reply_id,
+            payload_type="REPLY_COMMAND",
+            ts=current,
+        )
+        await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+
+    return {"status": "OK"}
+
+
+@app.get("/v1/replies/status")
+async def get_reply_statuses(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/replies/status", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    current = now_ms()
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+            (rel_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+        if rel["status"] != "ACTIVE":
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+        if device["device_id"] not in (rel["primary_device_id"], rel["secondary_device_id"]):
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Device is not part of this relationship")
+
+        rows = conn.execute(
+            """
+            SELECT reply_id, status, error_reason, updated_at
+            FROM reply_commands
+            WHERE relationship_id = ? AND expires_at > ?
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (rel_id, current, limit),
+        ).fetchall()
+
+    return {
+        "relationship_id": rel_id,
+        "statuses": [
+            {
+                "reply_id": r["reply_id"],
+                "status": r["status"],
+                "error_reason": r["error_reason"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ],
+        "server_time": current,
+    }
+
+
 @app.post("/v1/devices/revoke")
 async def revoke_device(request: Request):
     raw = await request.body()
@@ -1809,25 +2364,37 @@ async def device_status(request: Request):
     device = authenticate_headers(dict(request.headers), "GET", "/v1/devices/status", b"")
     current = now_ms()
     rel_id = device["relationship_id"]
+    pending = 0
+    status = "UNBOUND"
+    peer_online = False
+    peer_last_seen_at: int | None = None
     with db_tx() as conn:
-        pending = 0
-        status = "UNBOUND"
         if rel_id:
             pending = conn.execute(
                 "SELECT COUNT(*) FROM encrypted_events WHERE relationship_id = ? AND status = 'SERVER_ACCEPTED' AND expires_at > ?",
                 (rel_id, current),
             ).fetchone()[0]
             row = conn.execute(
-                "SELECT status FROM device_relationships WHERE relationship_id = ?",
+                "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
                 (rel_id,),
             ).fetchone()
             if row:
                 status = row["status"]
+                if status == "ACTIVE":
+                    peer_id = (
+                        row["secondary_device_id"]
+                        if device["device_id"] == row["primary_device_id"]
+                        else row["primary_device_id"]
+                    )
+                    peer_online = ws_hub.is_device_online(rel_id, peer_id)
+                    peer_last_seen_at = ws_hub.last_seen_for_device(rel_id, peer_id)
     return {
         "device_id": device["device_id"],
         "relationship_id": rel_id,
         "status": status,
         "pending_count": pending,
+        "peer_online": peer_online,
+        "peer_last_seen_at": peer_last_seen_at,
         "server_time": current,
     }
 
@@ -1845,18 +2412,124 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=4403, reason="No relationship")
         return
 
-    await websocket.accept()
-    if not ws_hub.register(rel_id, device["device_id"], device["role"], websocket):
-        await websocket.close(code=4429, reason="Too many concurrent WebSocket connections")
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+            (rel_id,),
+        ).fetchone()
+    if not rel or rel["status"] != "ACTIVE":
+        await websocket.close(code=4403, reason="Relationship invalid or revoked")
         return
+    if device["device_id"] == rel["primary_device_id"]:
+        effective_role = "PRIMARY"
+        peer_id = rel["secondary_device_id"]
+        peer_role = "SECONDARY"
+    elif device["device_id"] == rel["secondary_device_id"]:
+        effective_role = "SECONDARY"
+        peer_id = rel["primary_device_id"]
+        peer_role = "PRIMARY"
+    else:
+        await websocket.close(code=4403, reason="Device not in relationship")
+        return
+
+    await websocket.accept()
+    ws_hub.register(rel_id, device["device_id"], effective_role, websocket)
+
+    # Inform this device about peer liveness, and notify peer that this device is now online.
+    await ws_hub.send_peer_status_to_socket(
+        rel_id,
+        websocket,
+        peer_role=peer_role,
+        peer_online=ws_hub.is_device_online(rel_id, peer_id),
+    )
+    await ws_hub.broadcast_peer_status(rel_id, peer_role=effective_role, peer_online=True)
+
+    # Push any queued SERVER_ACCEPTED events to Secondary immediately on WS connect.
+    if effective_role == "SECONDARY":
+        try:
+            pending_sync = _query_sync(device["device_id"], rel_id, 0, MAX_SYNC_BATCH_SIZE)
+            for env in pending_sync.get("events", []):
+                await ws_hub._safe_send(
+                    rel_id,
+                    websocket,
+                    json.dumps(
+                        {
+                            "type": "EVENT",
+                            "relationship_id": rel_id,
+                            "event_id": env["event_id"],
+                            "envelope": env,
+                            "timestamp": now_ms(),
+                        }
+                    ),
+                )
+        except Exception:
+            pass
+    elif effective_role == "PRIMARY":
+        try:
+            pending_replies = _query_pending_replies(device["device_id"], rel_id, MAX_SYNC_BATCH_SIZE)
+            for env in pending_replies:
+                await ws_hub._safe_send(
+                    rel_id,
+                    websocket,
+                    json.dumps(
+                        {
+                            "type": "REPLY_COMMAND",
+                            "relationship_id": rel_id,
+                            "event_id": env["event_id"],
+                            "envelope": env,
+                            "timestamp": now_ms(),
+                        }
+                    ),
+                )
+            with db_tx() as conn:
+                pending_media = conn.execute(
+                    """
+                    SELECT media_id FROM remote_media_requests
+                    WHERE relationship_id = ? AND status = 'PENDING' AND expires_at > ?
+                    ORDER BY requested_at ASC
+                    LIMIT 25
+                    """,
+                    (rel_id, now_ms()),
+                ).fetchall()
+                cat_row = conn.execute(
+                    "SELECT refresh_requested_at FROM remote_media_catalog WHERE relationship_id = ?",
+                    (rel_id,),
+                ).fetchone()
+            for mr in pending_media:
+                await ws_hub._safe_send(
+                    rel_id,
+                    websocket,
+                    json.dumps(
+                        {
+                            "type": "MEDIA_FETCH_REQUEST",
+                            "relationship_id": rel_id,
+                            "event_id": mr["media_id"],
+                            "timestamp": now_ms(),
+                        }
+                    ),
+                )
+            if cat_row and cat_row["refresh_requested_at"]:
+                await ws_hub._safe_send(
+                    rel_id,
+                    websocket,
+                    json.dumps(
+                        {
+                            "type": "MEDIA_CATALOG_REFRESH",
+                            "relationship_id": rel_id,
+                            "timestamp": now_ms(),
+                        }
+                    ),
+                )
+        except Exception:
+            pass
 
     connect_log = record_traffic_event(
         direction="WS CONNECT",
         method_or_type="WS /v1/ws",
         status="ONLINE",
-        summary=f"{device['role']} connected to live relay stream",
+        summary=f"{effective_role} connected to live relay stream",
         device_id=device["device_id"],
-        device_role=device["role"],
+        device_role=effective_role,
         relationship_id=rel_id,
     )
     await monitor_hub.broadcast({"type": "TRAFFIC", "log": connect_log, "timestamp": now_ms()})
@@ -1864,7 +2537,20 @@ async def websocket_endpoint(websocket: WebSocket):
 
     try:
         while True:
-            raw_text = await websocket.receive_text()
+            try:
+                raw_text = await asyncio.wait_for(websocket.receive_text(), timeout=35.0)
+            except asyncio.TimeoutError:
+                try:
+                    await websocket.send_text(json.dumps({"type": "PING", "relationship_id": rel_id, "timestamp": now_ms()}))
+                    raw_text = await asyncio.wait_for(websocket.receive_text(), timeout=15.0)
+                except (asyncio.TimeoutError, WebSocketDisconnect, Exception):
+                    try:
+                        await websocket.close(code=1001, reason="Heartbeat timeout")
+                    except Exception:
+                        pass
+                    break
+
+            ws_hub.touch(websocket)
             try:
                 frame = json.loads(raw_text)
             except json.JSONDecodeError:
@@ -1873,50 +2559,550 @@ async def websocket_endpoint(websocket: WebSocket):
             frame_type = frame.get("type")
             if frame_type == "PING":
                 await websocket.send_text(json.dumps({"type": "PONG", "relationship_id": rel_id, "timestamp": now_ms()}))
-            elif frame_type == "ACK" and device["role"] == "SECONDARY":
+            elif frame_type == "PONG":
+                continue
+            elif frame_type == "ACK" and effective_role == "SECONDARY":
                 ack_dict = frame.get("ack")
                 if ack_dict:
-                    ack_obj = AckItem(**ack_dict)
-                    acked = _record_acks(device["device_id"], rel_id, [ack_obj])
-                    if acked:
-                        await ws_hub.push_receipt_to_primary(rel_id, ack_dict)
-                        await monitor_hub.broadcast(
-                            {
-                                "type": "RECEIPT",
-                                "event_id": ack_obj.event_id,
-                                "relationship_id": rel_id,
-                                "recipient_received_at": ack_obj.received_at,
-                                "status": "DEVICE_RECEIVED",
-                                "timestamp": now_ms(),
-                            }
+                    try:
+                        ack_obj = AckItem(**ack_dict)
+                        acked = _record_acks(device["device_id"], rel_id, [ack_obj])
+                        if acked:
+                            await ws_hub._safe_send(
+                                rel_id,
+                                websocket,
+                                json.dumps(
+                                    {
+                                        "type": "ACK_CONFIRMED",
+                                        "relationship_id": rel_id,
+                                        "event_id": ack_obj.event_id,
+                                        "acknowledged_event_ids": acked,
+                                        "timestamp": now_ms(),
+                                    }
+                                ),
+                            )
+                            await ws_hub.push_receipt_to_primary(rel_id, ack_dict)
+                            await monitor_hub.broadcast(
+                                {
+                                    "type": "RECEIPT",
+                                    "event_id": ack_obj.event_id,
+                                    "relationship_id": rel_id,
+                                    "recipient_received_at": ack_obj.received_at,
+                                    "status": "DEVICE_RECEIVED",
+                                    "timestamp": now_ms(),
+                                }
+                            )
+                            ack_log = record_traffic_event(
+                                direction="SECONDARY -> PRIMARY",
+                                method_or_type="WS ACK",
+                                status="DEVICE_RECEIVED",
+                                summary=f"Confirmed delivery seq={ack_obj.sequence_number}",
+                                device_id=device["device_id"],
+                                device_role=effective_role,
+                                relationship_id=rel_id,
+                                event_id=ack_obj.event_id,
+                                sequence_number=ack_obj.sequence_number,
+                            )
+                            await monitor_hub.broadcast({"type": "TRAFFIC", "log": ack_log, "timestamp": now_ms()})
+                    except Exception:
+                        await ws_hub._safe_send(
+                            rel_id,
+                            websocket,
+                            json.dumps({"type": "ERROR", "relationship_id": rel_id, "status": "ACK_FAILED", "timestamp": now_ms()}),
                         )
-                        ack_log = record_traffic_event(
-                            direction="SECONDARY -> PRIMARY",
-                            method_or_type="WS ACK",
-                            status="DEVICE_RECEIVED",
-                            summary=f"Confirmed delivery seq={ack_obj.sequence_number}",
-                            device_id=device["device_id"],
-                            device_role=device["role"],
-                            relationship_id=rel_id,
-                            event_id=ack_obj.event_id,
-                            sequence_number=ack_obj.sequence_number,
-                        )
-                        await monitor_hub.broadcast({"type": "TRAFFIC", "log": ack_log, "timestamp": now_ms()})
     except WebSocketDisconnect:
         pass
     finally:
         ws_hub.unregister(rel_id, websocket)
+        still_online = ws_hub.is_device_online(rel_id, device["device_id"])
+        if not still_online:
+            await ws_hub.broadcast_peer_status(rel_id, peer_role=effective_role, peer_online=False)
         disconnect_log = record_traffic_event(
             direction="WS DISCONNECT",
             method_or_type="WS /v1/ws",
             status="OFFLINE",
-            summary=f"{device['role']} disconnected from relay stream",
+            summary=f"{effective_role} disconnected from relay stream",
             device_id=device["device_id"],
-            device_role=device["role"],
+            device_role=effective_role,
             relationship_id=rel_id,
         )
         await monitor_hub.broadcast({"type": "TRAFFIC", "log": disconnect_log, "timestamp": now_ms()})
         await monitor_hub.broadcast({"type": "DEVICE_UPDATE", "timestamp": now_ms()})
+
+
+# ---------------------------------------------------------------------------
+# E2EE Remote Gallery Catalog & Media Fetch Endpoints
+# ---------------------------------------------------------------------------
+
+def _safe_media_token(value: str) -> str:
+    return "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in value)[:96]
+
+
+def _get_active_relationship_member(conn: sqlite3.Connection, relationship_id: str, device_id: str) -> sqlite3.Row:
+    rel = conn.execute(
+        "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+        (relationship_id,),
+    ).fetchone()
+    if not rel:
+        raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+    if rel["status"] != "ACTIVE":
+        raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+    if device_id not in (rel["primary_device_id"], rel["secondary_device_id"]):
+        raise RelayError(403, "UNAUTHORIZED_DEVICE", "Device is not part of this relationship")
+    return rel
+
+
+@app.post("/v1/media/catalog")
+async def upload_media_catalog(request: Request):
+    raw = await request.body()
+    if len(raw) > MAX_MEDIA_CATALOG_BYTES:
+        raise RelayError(413, "INVALID_PAYLOAD", "Media catalog exceeds limit")
+    device = authenticate_headers(dict(request.headers), "POST", "/v1/media/catalog", raw)
+    req = MediaCatalogUploadRequest.model_validate_json(raw)
+    if req.protocol_version != PROTOCOL_VERSION:
+        raise RelayError(426, "UNSUPPORTED_PROTOCOL", "Unsupported protocol version")
+
+    current = now_ms()
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, req.relationship_id, device["device_id"])
+        if rel["primary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Primary may publish gallery catalog")
+
+        conn.execute(
+            """
+            INSERT INTO remote_media_catalog (
+                relationship_id, key_epoch, item_count, ciphertext, nonce, authentication_tag,
+                ciphertext_hash, updated_at, refresh_requested_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            ON CONFLICT(relationship_id) DO UPDATE SET
+                key_epoch=excluded.key_epoch,
+                item_count=excluded.item_count,
+                ciphertext=excluded.ciphertext,
+                nonce=excluded.nonce,
+                authentication_tag=excluded.authentication_tag,
+                ciphertext_hash=excluded.ciphertext_hash,
+                updated_at=excluded.updated_at,
+                refresh_requested_at=NULL
+            """,
+            (
+                req.relationship_id,
+                req.key_epoch,
+                req.item_count,
+                req.ciphertext,
+                req.nonce,
+                req.authentication_tag,
+                req.ciphertext_hash,
+                current,
+            ),
+        )
+
+    await ws_hub.push_media_frame_to_role(req.relationship_id, "SECONDARY", "MEDIA_CATALOG_UPDATED")
+    log = record_traffic_event(
+        direction="PRIMARY -> SECONDARY",
+        method_or_type="POST /v1/media/catalog",
+        status="CATALOG_UPDATED",
+        summary=f"Published encrypted gallery catalog ({req.item_count} items)",
+        device_id=device["device_id"],
+        device_role="PRIMARY",
+        relationship_id=req.relationship_id,
+        payload_type="MEDIA_CATALOG",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    return {
+        "relationship_id": req.relationship_id,
+        "item_count": req.item_count,
+        "updated_at": current,
+    }
+
+
+@app.get("/v1/media/catalog")
+async def get_media_catalog(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/media/catalog", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    with db_tx() as conn:
+        _get_active_relationship_member(conn, rel_id, device["device_id"])
+        row = conn.execute(
+            """
+            SELECT relationship_id, key_epoch, item_count, ciphertext, nonce, authentication_tag,
+                   ciphertext_hash, updated_at
+            FROM remote_media_catalog
+            WHERE relationship_id = ?
+            """,
+            (rel_id,),
+        ).fetchone()
+
+    if not row:
+        return {
+            "relationship_id": rel_id,
+            "available": False,
+            "key_epoch": 1,
+            "item_count": 0,
+            "ciphertext": None,
+            "nonce": None,
+            "authentication_tag": None,
+            "ciphertext_hash": None,
+            "updated_at": 0,
+        }
+
+    return {
+        "relationship_id": row["relationship_id"],
+        "available": True,
+        "key_epoch": row["key_epoch"],
+        "item_count": row["item_count"],
+        "ciphertext": row["ciphertext"],
+        "nonce": row["nonce"],
+        "authentication_tag": row["authentication_tag"],
+        "ciphertext_hash": row["ciphertext_hash"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@app.post("/v1/media/catalog/refresh")
+async def request_media_catalog_refresh(request: Request):
+    raw = await request.body()
+    device = authenticate_headers(dict(request.headers), "POST", "/v1/media/catalog/refresh", raw)
+    req = MediaCatalogRefreshRequest.model_validate_json(raw)
+    current = now_ms()
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, req.relationship_id, device["device_id"])
+        if rel["secondary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may request gallery refresh")
+        existing = conn.execute(
+            "SELECT relationship_id FROM remote_media_catalog WHERE relationship_id = ?",
+            (req.relationship_id,),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE remote_media_catalog SET refresh_requested_at = ? WHERE relationship_id = ?",
+                (current, req.relationship_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO remote_media_catalog (
+                    relationship_id, key_epoch, item_count, ciphertext, nonce, authentication_tag,
+                    ciphertext_hash, updated_at, refresh_requested_at
+                ) VALUES (?, 1, 0, '', '', '', '', 0, ?)
+                """,
+                (req.relationship_id, current),
+            )
+
+    await ws_hub.push_media_frame_to_role(req.relationship_id, "PRIMARY", "MEDIA_CATALOG_REFRESH")
+    return {"status": "REFRESH_REQUESTED", "server_time": current}
+
+
+@app.post("/v1/media/request")
+async def request_remote_media(request: Request):
+    raw = await request.body()
+    device = authenticate_headers(dict(request.headers), "POST", "/v1/media/request", raw)
+    req = MediaFetchRequestBody.model_validate_json(raw)
+    current = now_ms()
+    expires_at = current + MEDIA_TTL_MS
+
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, req.relationship_id, device["device_id"])
+        if rel["secondary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may request remote media")
+        existing = conn.execute(
+            """
+            SELECT status, mime_type, file_name, byte_size, blob_path, expires_at
+            FROM remote_media_requests
+            WHERE relationship_id = ? AND media_id = ?
+            """,
+            (req.relationship_id, req.media_id),
+        ).fetchone()
+        if existing and existing["status"] == "READY" and existing["expires_at"] > current and existing["blob_path"] and Path(existing["blob_path"]).exists():
+            return {
+                "relationship_id": req.relationship_id,
+                "media_id": req.media_id,
+                "status": "READY",
+                "mime_type": existing["mime_type"],
+                "file_name": existing["file_name"],
+                "byte_size": existing["byte_size"],
+            }
+
+        conn.execute(
+            """
+            INSERT INTO remote_media_requests (
+                relationship_id, media_id, requested_at, updated_at, status,
+                mime_type, file_name, nonce, authentication_tag, ciphertext_sha256,
+                key_epoch, byte_size, error_reason, blob_path, expires_at
+            ) VALUES (?, ?, ?, ?, 'PENDING', NULL, NULL, NULL, NULL, NULL, 1, 0, NULL, NULL, ?)
+            ON CONFLICT(relationship_id, media_id) DO UPDATE SET
+                requested_at=excluded.requested_at,
+                updated_at=excluded.updated_at,
+                status='PENDING',
+                error_reason=NULL,
+                expires_at=excluded.expires_at
+            """,
+            (req.relationship_id, req.media_id, current, current, expires_at),
+        )
+
+    await ws_hub.push_media_frame_to_role(req.relationship_id, "PRIMARY", "MEDIA_FETCH_REQUEST", event_id=req.media_id)
+    log = record_traffic_event(
+        direction="SECONDARY -> PRIMARY",
+        method_or_type="POST /v1/media/request",
+        status="PENDING",
+        summary=f"Requested remote media {req.media_id[:16]}",
+        device_id=device["device_id"],
+        device_role="SECONDARY",
+        relationship_id=req.relationship_id,
+        event_id=req.media_id,
+        payload_type="MEDIA_FETCH",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    return {
+        "relationship_id": req.relationship_id,
+        "media_id": req.media_id,
+        "status": "PENDING",
+    }
+
+
+@app.get("/v1/media/requests/pending")
+async def get_pending_media_requests(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/media/requests/pending", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    current = now_ms()
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
+        if rel["primary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Primary may fetch pending media requests")
+        rows = conn.execute(
+            """
+            SELECT media_id
+            FROM remote_media_requests
+            WHERE relationship_id = ? AND status = 'PENDING' AND expires_at > ?
+            ORDER BY requested_at ASC
+            LIMIT 25
+            """,
+            (rel_id, current),
+        ).fetchall()
+        cat_row = conn.execute(
+            "SELECT refresh_requested_at FROM remote_media_catalog WHERE relationship_id = ?",
+            (rel_id,),
+        ).fetchone()
+        refresh_requested = bool(cat_row and cat_row["refresh_requested_at"])
+
+    return {
+        "relationship_id": rel_id,
+        "media_ids": [r["media_id"] for r in rows],
+        "refresh_requested": refresh_requested,
+        "server_time": current,
+    }
+
+
+@app.post("/v1/media/upload/{media_id}")
+async def upload_encrypted_media(media_id: str, request: Request):
+    raw = await request.body()
+    if len(raw) > MAX_MEDIA_BLOB_BYTES:
+        raise RelayError(413, "INVALID_PAYLOAD", "Encrypted media exceeds 50 MB limit")
+    device = authenticate_headers(dict(request.headers), "POST", f"/v1/media/upload/{media_id}", raw)
+    h = {k.lower(): v for k, v in request.headers.items()}
+    rel_id = h.get("x-relationship-id", "").strip() or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing X-Relationship-Id")
+
+    nonce = h.get("x-media-nonce", "").strip()
+    tag = h.get("x-media-tag", "").strip()
+    expected_sha = h.get("x-media-sha256", "").strip()
+    key_epoch = int(h.get("x-media-key-epoch", "1") or "1")
+    mime_type = h.get("x-media-mime", "application/octet-stream").strip()[:120]
+    file_name = h.get("x-media-name", f"media_{media_id}").strip()[:180]
+    error_reason = h.get("x-media-error", "").strip()[:240]
+
+    current = now_ms()
+    expires_at = current + MEDIA_TTL_MS
+
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
+        if rel["primary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Primary may upload media blobs")
+
+        if error_reason:
+            conn.execute(
+                """
+                INSERT INTO remote_media_requests (
+                    relationship_id, media_id, requested_at, updated_at, status,
+                    mime_type, file_name, error_reason, expires_at
+                ) VALUES (?, ?, ?, ?, 'FAILED', ?, ?, ?, ?)
+                ON CONFLICT(relationship_id, media_id) DO UPDATE SET
+                    updated_at=excluded.updated_at,
+                    status='FAILED',
+                    error_reason=excluded.error_reason
+                """,
+                (rel_id, media_id, current, current, mime_type, file_name, error_reason, expires_at),
+            )
+        else:
+            if not raw or not nonce or not tag or not expected_sha:
+                raise RelayError(400, "INVALID_PAYLOAD", "Missing encrypted media metadata headers")
+            actual_sha = sha256_hex(raw)
+            if not hmac.compare_digest(actual_sha, expected_sha):
+                raise RelayError(400, "INVALID_PAYLOAD", "Encrypted media SHA-256 mismatch")
+
+            MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+            blob_file = MEDIA_DIR / f"{_safe_media_token(rel_id)}_{_safe_media_token(media_id)}.bin"
+            blob_file.write_bytes(raw)
+            conn.execute(
+                """
+                INSERT INTO remote_media_requests (
+                    relationship_id, media_id, requested_at, updated_at, status,
+                    mime_type, file_name, nonce, authentication_tag, ciphertext_sha256,
+                    key_epoch, byte_size, error_reason, blob_path, expires_at
+                ) VALUES (?, ?, ?, ?, 'READY', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                ON CONFLICT(relationship_id, media_id) DO UPDATE SET
+                    updated_at=excluded.updated_at,
+                    status='READY',
+                    mime_type=excluded.mime_type,
+                    file_name=excluded.file_name,
+                    nonce=excluded.nonce,
+                    authentication_tag=excluded.authentication_tag,
+                    ciphertext_sha256=excluded.ciphertext_sha256,
+                    key_epoch=excluded.key_epoch,
+                    byte_size=excluded.byte_size,
+                    error_reason=NULL,
+                    blob_path=excluded.blob_path,
+                    expires_at=excluded.expires_at
+                """,
+                (
+                    rel_id,
+                    media_id,
+                    current,
+                    current,
+                    mime_type,
+                    file_name,
+                    nonce,
+                    tag,
+                    actual_sha,
+                    key_epoch,
+                    len(raw),
+                    str(blob_file),
+                    expires_at,
+                ),
+            )
+
+    if error_reason:
+        await ws_hub.push_media_frame_to_role(rel_id, "SECONDARY", "MEDIA_FAILED", event_id=media_id)
+        return {"relationship_id": rel_id, "media_id": media_id, "status": "FAILED", "byte_size": 0}
+
+    await ws_hub.push_media_frame_to_role(rel_id, "SECONDARY", "MEDIA_READY", event_id=media_id)
+    log = record_traffic_event(
+        direction="PRIMARY -> SECONDARY",
+        method_or_type=f"POST /v1/media/upload/{media_id[:12]}",
+        status="READY",
+        summary=f"Uploaded encrypted media {file_name} ({len(raw)} bytes)",
+        device_id=device["device_id"],
+        device_role="PRIMARY",
+        relationship_id=rel_id,
+        event_id=media_id,
+        payload_type="MEDIA_BLOB",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    return {
+        "relationship_id": rel_id,
+        "media_id": media_id,
+        "status": "READY",
+        "byte_size": len(raw),
+    }
+
+
+@app.get("/v1/media/status/{media_id}")
+async def get_media_status(
+    media_id: str,
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", f"/v1/media/status/{media_id}", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    with db_tx() as conn:
+        _get_active_relationship_member(conn, rel_id, device["device_id"])
+        row = conn.execute(
+            """
+            SELECT status, mime_type, file_name, byte_size, error_reason
+            FROM remote_media_requests
+            WHERE relationship_id = ? AND media_id = ?
+            """,
+            (rel_id, media_id),
+        ).fetchone()
+
+    if not row:
+        return {
+            "relationship_id": rel_id,
+            "media_id": media_id,
+            "status": "NOT_FOUND",
+            "byte_size": 0,
+        }
+
+    return {
+        "relationship_id": rel_id,
+        "media_id": media_id,
+        "status": row["status"],
+        "mime_type": row["mime_type"],
+        "file_name": row["file_name"],
+        "byte_size": row["byte_size"],
+        "error_reason": row["error_reason"],
+    }
+
+
+@app.get("/v1/media/download/{media_id}")
+async def download_encrypted_media(
+    media_id: str,
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", f"/v1/media/download/{media_id}", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    current = now_ms()
+    with db_tx() as conn:
+        _get_active_relationship_member(conn, rel_id, device["device_id"])
+        row = conn.execute(
+            """
+            SELECT status, mime_type, file_name, nonce, authentication_tag,
+                   ciphertext_sha256, key_epoch, blob_path, expires_at
+            FROM remote_media_requests
+            WHERE relationship_id = ? AND media_id = ?
+            """,
+            (rel_id, media_id),
+        ).fetchone()
+
+    if not row or row["status"] != "READY" or not row["blob_path"]:
+        raise RelayError(404, "INVALID_EVENT", "Requested media is not ready")
+    if row["expires_at"] <= current:
+        raise RelayError(410, "EXPIRED_EVENT", "Requested media expired")
+    blob_file = Path(row["blob_path"])
+    if not blob_file.exists():
+        raise RelayError(404, "INVALID_EVENT", "Media blob missing on relay")
+
+    payload = blob_file.read_bytes()
+    headers = {
+        "X-Media-Nonce": row["nonce"] or "",
+        "X-Media-Tag": row["authentication_tag"] or "",
+        "X-Media-Sha256": row["ciphertext_sha256"] or "",
+        "X-Media-Key-Epoch": str(row["key_epoch"] or 1),
+        "X-Media-Mime": row["mime_type"] or "application/octet-stream",
+        "X-Media-Name": row["file_name"] or f"media_{media_id}",
+    }
+    return Response(content=payload, media_type="application/octet-stream", headers=headers)
 
 
 # ---------------------------------------------------------------------------
@@ -2262,6 +3448,9 @@ async def discovery_pair_accept(request: Request):
             ),
         )
 
+    for sr in stale_rels:
+        await ws_hub.close_relationship(sr["relationship_id"])
+
     initiator_assigned_role = "PRIMARY" if initiator_is_primary else "SECONDARY"
     acceptor_assigned_role = "SECONDARY" if initiator_is_primary else "PRIMARY"
 
@@ -2454,7 +3643,19 @@ async def discovery_websocket_endpoint(websocket: WebSocket):
 
     try:
         while True:
-            raw_text = await websocket.receive_text()
+            try:
+                raw_text = await asyncio.wait_for(websocket.receive_text(), timeout=35.0)
+            except asyncio.TimeoutError:
+                try:
+                    await websocket.send_text(json.dumps({"type": "PING", "timestamp": now_ms()}))
+                    raw_text = await asyncio.wait_for(websocket.receive_text(), timeout=15.0)
+                except (asyncio.TimeoutError, WebSocketDisconnect, Exception):
+                    try:
+                        await websocket.close(code=1001, reason="Discovery heartbeat timeout")
+                    except Exception:
+                        pass
+                    break
+
             try:
                 frame = json.loads(raw_text)
             except json.JSONDecodeError:
@@ -2469,6 +3670,12 @@ async def discovery_websocket_endpoint(websocket: WebSocket):
                         (now, dev_id),
                     )
                 await websocket.send_text(json.dumps({"type": "PONG", "timestamp": now}))
+            elif frame_type == "PONG":
+                with db_tx() as conn:
+                    conn.execute(
+                        "UPDATE discovered_devices SET online = 1, last_seen_at = ? WHERE device_id = ?",
+                        (now, dev_id),
+                    )
             elif frame_type == "ANNOUNCE":
                 new_name = str(frame.get("device_name") or device_name)[:48]
                 new_role = str(frame.get("role") or role)
@@ -2505,6 +3712,11 @@ def _query_monitor_overview() -> dict[str, Any]:
     active_ws_device_ids = {
         dev_id
         for peers in ws_hub.rooms.values()
+        for dev_id, _, _ in peers
+    }
+    active_rel_device_pairs = {
+        (rel_id, dev_id)
+        for rel_id, peers in ws_hub.rooms.items()
         for dev_id, _, _ in peers
     }
     with db_tx() as conn:
@@ -2552,10 +3764,10 @@ def _query_monitor_overview() -> dict[str, Any]:
                 "relationship_id": r["relationship_id"],
                 "primary_device_id": r["primary_device_id"],
                 "primary_name": r["primary_name"] or r["primary_device_id"],
-                "primary_online": r["primary_device_id"] in active_ws_device_ids or discovery_hub.is_online(r["primary_device_id"]),
+                "primary_online": (r["relationship_id"], r["primary_device_id"]) in active_rel_device_pairs,
                 "secondary_device_id": r["secondary_device_id"],
                 "secondary_name": r["secondary_name"] or r["secondary_device_id"],
-                "secondary_online": r["secondary_device_id"] in active_ws_device_ids or discovery_hub.is_online(r["secondary_device_id"]),
+                "secondary_online": (r["relationship_id"], r["secondary_device_id"]) in active_rel_device_pairs,
                 "key_epoch": r["key_epoch"],
                 "status": r["status"],
                 "created_at": r["created_at"],
@@ -2600,6 +3812,7 @@ def _row_to_monitor_item(row: sqlite3.Row, stream: str) -> dict[str, Any]:
         "title": row["monitor_title"],
         "body": row["monitor_body"],
         "source_package": row["monitor_source_package"],
+        "source_app_name": row["monitor_source_app_name"] if "monitor_source_app_name" in row.keys() else None,
         "source_category": row["monitor_source_category"],
         "captured_at": row["monitor_captured_at"],
         "calendar_start_at": row["monitor_calendar_start_at"],
@@ -2663,7 +3876,7 @@ async def monitor_overview(request: Request):
 async def monitor_feed(
     request: Request,
     source_role: Literal["ALL", "PRIMARY", "SECONDARY"] = Query(default="ALL"),
-    payload_type: Literal["ALL", "NOTIFICATION", "CALENDAR_EVENT", "HEARTBEAT_TEST"] = Query(default="ALL"),
+    payload_type: Literal["ALL", "NOTIFICATION", "CALENDAR_EVENT", "HEARTBEAT_TEST", "CALL_LOG"] = Query(default="ALL"),
     q: str = Query(default="", max_length=120),
     limit: int = Query(default=100, ge=1, le=200),
 ):
@@ -2678,7 +3891,8 @@ async def monitor_feed(
                 SELECT e.event_id, e.relationship_id, e.source_device_id, e.destination_device_id,
                        e.sequence_number, e.payload_type, e.status, e.created_at, e.accepted_at,
                        e.recipient_received_at, e.expires_at, e.ciphertext_hash,
-                       e.monitor_title, e.monitor_body, e.monitor_source_package, e.monitor_source_category,
+                       e.monitor_title, e.monitor_body, e.monitor_source_package, e.monitor_source_app_name,
+                       e.monitor_source_category,
                        e.monitor_captured_at, e.monitor_calendar_start_at, e.monitor_calendar_end_at,
                        e.monitor_calendar_location, e.monitor_priority,
                        ds.device_name AS source_device_name,
@@ -2702,7 +3916,8 @@ async def monitor_feed(
                        s.sequence_number, s.payload_type, 'ARCHIVED_SERVER_ONLY' AS status,
                        s.created_at, s.accepted_at, NULL AS recipient_received_at, s.expires_at,
                        s.ciphertext_hash,
-                       s.monitor_title, s.monitor_body, s.monitor_source_package, s.monitor_source_category,
+                       s.monitor_title, s.monitor_body, s.monitor_source_package, s.monitor_source_app_name,
+                       s.monitor_source_category,
                        s.monitor_captured_at, s.monitor_calendar_start_at, s.monitor_calendar_end_at,
                        s.monitor_calendar_location, s.monitor_priority,
                        ds.device_name AS source_device_name,
@@ -2728,6 +3943,7 @@ async def monitor_feed(
             if search in (it["title"] or "").lower()
             or search in (it["body"] or "").lower()
             or search in (it["source_package"] or "").lower()
+            or search in (it.get("source_app_name") or "").lower()
             or search in (it["source_device_name"] or "").lower()
             or search in (it["destination_device_name"] or "").lower()
         ]
@@ -2763,7 +3979,18 @@ async def monitor_websocket(websocket: WebSocket):
     monitor_hub.register(websocket)
     try:
         while True:
-            raw_text = await websocket.receive_text()
+            try:
+                raw_text = await asyncio.wait_for(websocket.receive_text(), timeout=35.0)
+            except asyncio.TimeoutError:
+                try:
+                    await websocket.send_text(json.dumps({"type": "PING", "timestamp": now_ms()}))
+                    raw_text = await asyncio.wait_for(websocket.receive_text(), timeout=15.0)
+                except (asyncio.TimeoutError, WebSocketDisconnect, Exception):
+                    try:
+                        await websocket.close(code=1001, reason="Monitor heartbeat timeout")
+                    except Exception:
+                        pass
+                    break
             try:
                 frame = json.loads(raw_text)
             except json.JSONDecodeError:
@@ -3565,7 +4792,9 @@ MONITOR_HTML = r"""<!DOCTYPE html>
       }
 
       const foot = el('div', 'notif-foot');
-      const pkgText = item.source_package ? item.source_package : (item.source_category || 'notification');
+      const pkgText = item.source_app_name
+        ? (item.source_package ? item.source_app_name + ' (' + item.source_package + ')' : item.source_app_name)
+        : (item.source_package ? item.source_package : (item.source_category || 'notification'));
       foot.appendChild(el('span', 'mono', pkgText));
 
       const rightFoot = el('div', 'notif-meta-right');
@@ -3731,3 +4960,4 @@ async def monitor_frontend():
             ),
         },
     )
+
