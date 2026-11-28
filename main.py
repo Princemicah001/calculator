@@ -742,6 +742,7 @@ class WebSocketHub:
                 "type": frame_type,
                 "relationship_id": relationship_id,
                 "event_id": event_id,
+                "media_id": event_id,
                 "timestamp": now_ms(),
             }
         )
@@ -2504,6 +2505,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             "type": "MEDIA_FETCH_REQUEST",
                             "relationship_id": rel_id,
                             "event_id": mr["media_id"],
+                            "media_id": mr["media_id"],
                             "timestamp": now_ms(),
                         }
                     ),
@@ -2897,9 +2899,11 @@ async def get_pending_media_requests(
         ).fetchone()
         refresh_requested = bool(cat_row and cat_row["refresh_requested_at"])
 
+    media_id_list = [r["media_id"] for r in rows]
     return {
         "relationship_id": rel_id,
-        "media_ids": [r["media_id"] for r in rows],
+        "media_ids": media_id_list,
+        "pending_media_ids": media_id_list,
         "refresh_requested": refresh_requested,
         "server_time": current,
     }
@@ -3094,13 +3098,15 @@ async def download_encrypted_media(
         raise RelayError(404, "INVALID_EVENT", "Media blob missing on relay")
 
     payload = blob_file.read_bytes()
+    safe_name = (row["file_name"] or f"media_{media_id}").encode("ascii", "replace").decode("ascii")
+    safe_mime = (row["mime_type"] or "application/octet-stream").encode("ascii", "replace").decode("ascii")
     headers = {
         "X-Media-Nonce": row["nonce"] or "",
         "X-Media-Tag": row["authentication_tag"] or "",
         "X-Media-Sha256": row["ciphertext_sha256"] or "",
         "X-Media-Key-Epoch": str(row["key_epoch"] or 1),
-        "X-Media-Mime": row["mime_type"] or "application/octet-stream",
-        "X-Media-Name": row["file_name"] or f"media_{media_id}",
+        "X-Media-Mime": safe_mime,
+        "X-Media-Name": safe_name,
     }
     return Response(content=payload, media_type="application/octet-stream", headers=headers)
 
