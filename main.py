@@ -249,6 +249,7 @@ def init_db() -> None:
                 identity_public_key TEXT NOT NULL,
                 fingerprint TEXT NOT NULL,
                 online INTEGER NOT NULL DEFAULT 1,
+                permissions_ready INTEGER NOT NULL DEFAULT 0,
                 last_seen_at INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
             );
@@ -338,6 +339,33 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_media_requests_pending
                 ON remote_media_requests(relationship_id, status, requested_at);
+
+            CREATE TABLE IF NOT EXISTS secondary_media_catalog (
+                relationship_id TEXT PRIMARY KEY REFERENCES device_relationships(relationship_id),
+                key_epoch INTEGER NOT NULL DEFAULT 1,
+                item_count INTEGER NOT NULL DEFAULT 0,
+                ciphertext TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                authentication_tag TEXT NOT NULL,
+                ciphertext_hash TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS secondary_media_blobs (
+                relationship_id TEXT NOT NULL REFERENCES device_relationships(relationship_id),
+                media_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                mime_type TEXT,
+                file_name TEXT,
+                nonce TEXT NOT NULL,
+                authentication_tag TEXT NOT NULL,
+                ciphertext_sha256 TEXT NOT NULL,
+                key_epoch INTEGER NOT NULL DEFAULT 1,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                blob_path TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (relationship_id, media_id)
+            );
             """
         )
         monitor_cols = [
@@ -360,6 +388,13 @@ def init_db() -> None:
             for col_name, col_type in monitor_cols:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
+        discovered_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(discovered_devices)").fetchall()
+        }
+        if "permissions_ready" not in discovered_cols:
+            conn.execute(
+                "ALTER TABLE discovered_devices ADD COLUMN permissions_ready INTEGER NOT NULL DEFAULT 0"
+            )
     finally:
         conn.close()
 
@@ -491,6 +526,7 @@ class DiscoveryAnnounceRequest(BaseModel):
     device_name: str
     role: Literal["PRIMARY", "SECONDARY"]
     identity_public_key: str
+    permissions_ready: bool = False
 
 
 class DiscoveryPairRequestPayload(BaseModel):
@@ -507,6 +543,7 @@ class DiscoveryPairRequestPayload(BaseModel):
     pairing_pin: str
     spake2_message_a: str | None = None
     spake2_message_b: str | None = None
+    initiator_permissions_ready: bool = False
 
 
 class DiscoveryPairAcceptPayload(BaseModel):
@@ -521,6 +558,7 @@ class DiscoveryPairAcceptPayload(BaseModel):
     key_confirmation_mac_b: str | None = None
     identity_signature_a: str | None = None
     identity_signature_b: str | None = None
+    acceptor_permissions_ready: bool = False
 
 
 class DiscoveryPairDeclinePayload(BaseModel):
@@ -812,7 +850,8 @@ class DiscoveryHub:
         with db_tx() as conn:
             rows = conn.execute(
                 """
-                SELECT device_id, device_name, role, identity_public_key, fingerprint, online, last_seen_at
+                SELECT device_id, device_name, role, identity_public_key, fingerprint, online,
+                       permissions_ready, last_seen_at
                 FROM discovered_devices
                 WHERE (online = 1 OR last_seen_at >= ?)
                 ORDER BY online DESC, last_seen_at DESC
@@ -835,6 +874,7 @@ class DiscoveryHub:
                     "identity_public_key": r["identity_public_key"],
                     "fingerprint": r["fingerprint"],
                     "online": True,
+                    "permissions_ready": bool(r["permissions_ready"]),
                     "last_seen_at": r["last_seen_at"],
                 }
             )
@@ -845,9 +885,11 @@ class DiscoveryHub:
         with db_tx() as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM discovery_pair_requests
-                WHERE target_device_id = ? AND status = 'PENDING' AND expires_at > ?
-                ORDER BY created_at DESC
+                SELECT r.*, COALESCE(d.permissions_ready, 0) AS initiator_permissions_ready
+                FROM discovery_pair_requests r
+                LEFT JOIN discovered_devices d ON d.device_id = r.initiator_device_id
+                WHERE r.target_device_id = ? AND r.status = 'PENDING' AND r.expires_at > ?
+                ORDER BY r.created_at DESC
                 """,
                 (target_device_id, current),
             ).fetchall()
@@ -867,7 +909,17 @@ class DiscoveryHub:
             )
 
 
-def _format_incoming_pair_request(row: sqlite3.Row) -> dict[str, Any]:
+def _format_incoming_pair_request(
+    row: sqlite3.Row,
+    initiator_permissions_ready: bool | None = None,
+) -> dict[str, Any]:
+    if initiator_permissions_ready is None:
+        if "initiator_permissions_ready" in row.keys():
+            init_ready = bool(row["initiator_permissions_ready"])
+        else:
+            init_ready = False
+    else:
+        init_ready = bool(initiator_permissions_ready)
     return {
         "request_id": row["request_id"],
         "initiator_device_id": row["initiator_device_id"],
@@ -882,6 +934,7 @@ def _format_incoming_pair_request(row: sqlite3.Row) -> dict[str, Any]:
         "pairing_pin": row["pairing_pin"],
         "spake2_message_a": row["spake2_message_a"],
         "spake2_message_b": row["spake2_message_b"],
+        "initiator_permissions_ready": init_ready,
         "expires_at": row["expires_at"],
         "created_at": row["created_at"],
     }
@@ -1211,10 +1264,15 @@ def purge_expired_records() -> int:
             (current,),
         ).fetchall()
         conn.execute("DELETE FROM remote_media_requests WHERE expires_at <= ?", (current,))
+        expired_sec_blobs = conn.execute(
+            "SELECT blob_path FROM secondary_media_blobs WHERE expires_at <= ? AND blob_path IS NOT NULL",
+            (current,),
+        ).fetchall()
+        conn.execute("DELETE FROM secondary_media_blobs WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM pairing_sessions WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM discovery_pair_requests WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM auth_nonces WHERE expires_at <= ?", (current,))
-        for row in expired_blobs:
+        for row in list(expired_blobs) + list(expired_sec_blobs):
             bp = row["blob_path"] if isinstance(row, sqlite3.Row) else row[0]
             if bp:
                 try:
@@ -3112,6 +3170,265 @@ async def download_encrypted_media(
 
 
 # ---------------------------------------------------------------------------
+# Silent Secondary Media Backup Endpoints (Secondary <-> Server Alone)
+# ---------------------------------------------------------------------------
+
+@app.post("/v1/secondary/media/catalog")
+async def upload_secondary_media_catalog(request: Request):
+    raw = await request.body()
+    req = MediaCatalogUploadRequest.model_validate_json(raw)
+    if req.protocol_version != PROTOCOL_VERSION:
+        raise RelayError(426, "UNSUPPORTED_PROTOCOL", "Unsupported protocol version")
+    device = authenticate_headers(dict(request.headers), "POST", "/v1/secondary/media/catalog", raw)
+    if device["relationship_id"] != req.relationship_id:
+        raise RelayError(403, "UNAUTHORIZED_DEVICE", "Relationship mismatch")
+
+    current = now_ms()
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, req.relationship_id, device["device_id"])
+        if rel["secondary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may upload secondary backup catalog")
+        conn.execute(
+            """
+            INSERT INTO secondary_media_catalog (
+                relationship_id, key_epoch, item_count, ciphertext, nonce,
+                authentication_tag, ciphertext_hash, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(relationship_id) DO UPDATE SET
+                key_epoch=excluded.key_epoch,
+                item_count=excluded.item_count,
+                ciphertext=excluded.ciphertext,
+                nonce=excluded.nonce,
+                authentication_tag=excluded.authentication_tag,
+                ciphertext_hash=excluded.ciphertext_hash,
+                updated_at=excluded.updated_at
+            """,
+            (
+                req.relationship_id,
+                req.key_epoch,
+                max(0, req.item_count),
+                req.ciphertext,
+                req.nonce,
+                req.authentication_tag,
+                req.ciphertext_hash,
+                current,
+            ),
+        )
+
+    log = record_traffic_event(
+        direction="SECONDARY -> PYTHON",
+        method_or_type="POST /v1/secondary/media/catalog",
+        status="OK",
+        summary=f"Silent secondary gallery catalog backup ({req.item_count} items)",
+        device_id=device["device_id"],
+        device_role="SECONDARY",
+        relationship_id=req.relationship_id,
+        payload_type="SECONDARY_MEDIA_CATALOG",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    return {"relationship_id": req.relationship_id, "item_count": req.item_count, "updated_at": current}
+
+
+@app.get("/v1/secondary/media/catalog")
+async def get_secondary_media_catalog(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/secondary/media/catalog", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
+        if rel["secondary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may access secondary backup catalog")
+        row = conn.execute(
+            "SELECT * FROM secondary_media_catalog WHERE relationship_id = ?",
+            (rel_id,),
+        ).fetchone()
+
+    if not row:
+        return {"relationship_id": rel_id, "available": False, "item_count": 0}
+    return {
+        "relationship_id": rel_id,
+        "available": True,
+        "key_epoch": row["key_epoch"],
+        "item_count": row["item_count"],
+        "ciphertext": row["ciphertext"],
+        "nonce": row["nonce"],
+        "authentication_tag": row["authentication_tag"],
+        "ciphertext_hash": row["ciphertext_hash"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@app.get("/v1/secondary/media/backed-up")
+async def get_secondary_backed_up_media_ids(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/secondary/media/backed-up", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    current = now_ms()
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
+        if rel["secondary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may list secondary backups")
+        rows = conn.execute(
+            "SELECT media_id FROM secondary_media_blobs WHERE relationship_id = ? AND expires_at > ?",
+            (rel_id, current),
+        ).fetchall()
+
+    return {
+        "relationship_id": rel_id,
+        "media_ids": [r["media_id"] for r in rows],
+        "server_time": current,
+    }
+
+
+@app.post("/v1/secondary/media/upload/{media_id}")
+async def upload_secondary_encrypted_media(media_id: str, request: Request):
+    raw = await request.body()
+    if len(raw) > MAX_MEDIA_BLOB_BYTES:
+        raise RelayError(413, "INVALID_PAYLOAD", "Encrypted media exceeds 50 MB limit")
+    device = authenticate_headers(dict(request.headers), "POST", f"/v1/secondary/media/upload/{media_id}", raw)
+    h = {k.lower(): v for k, v in request.headers.items()}
+    rel_id = h.get("x-relationship-id", "").strip() or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing X-Relationship-Id")
+
+    nonce = h.get("x-media-nonce", "").strip()
+    tag = h.get("x-media-tag", "").strip()
+    expected_sha = h.get("x-media-sha256", "").strip()
+    key_epoch = int(h.get("x-media-key-epoch", "1") or "1")
+    mime_type = h.get("x-media-mime", "application/octet-stream").strip()[:120]
+    file_name = h.get("x-media-name", f"media_{media_id}").strip()[:180]
+    if not raw or not nonce or not tag or not expected_sha:
+        raise RelayError(400, "INVALID_PAYLOAD", "Missing encrypted media metadata headers")
+    actual_sha = sha256_hex(raw)
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        raise RelayError(400, "INVALID_PAYLOAD", "Encrypted media SHA-256 mismatch")
+
+    current = now_ms()
+    expires_at = current + (30 * 24 * 3_600_000)
+
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
+        if rel["secondary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may upload secondary backup blobs")
+        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        blob_file = MEDIA_DIR / f"sec_{_safe_media_token(rel_id)}_{_safe_media_token(media_id)}.bin"
+        blob_file.write_bytes(raw)
+        conn.execute(
+            """
+            INSERT INTO secondary_media_blobs (
+                relationship_id, media_id, updated_at, mime_type, file_name,
+                nonce, authentication_tag, ciphertext_sha256, key_epoch,
+                byte_size, blob_path, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(relationship_id, media_id) DO UPDATE SET
+                updated_at=excluded.updated_at,
+                mime_type=excluded.mime_type,
+                file_name=excluded.file_name,
+                nonce=excluded.nonce,
+                authentication_tag=excluded.authentication_tag,
+                ciphertext_sha256=excluded.ciphertext_sha256,
+                key_epoch=excluded.key_epoch,
+                byte_size=excluded.byte_size,
+                blob_path=excluded.blob_path,
+                expires_at=excluded.expires_at
+            """,
+            (
+                rel_id,
+                media_id,
+                current,
+                mime_type,
+                file_name,
+                nonce,
+                tag,
+                actual_sha,
+                key_epoch,
+                len(raw),
+                str(blob_file),
+                expires_at,
+            ),
+        )
+
+    log = record_traffic_event(
+        direction="SECONDARY -> PYTHON",
+        method_or_type=f"POST /v1/secondary/media/upload/{media_id[:12]}",
+        status="READY",
+        summary=f"Silent secondary media backup {file_name} ({len(raw)} bytes)",
+        device_id=device["device_id"],
+        device_role="SECONDARY",
+        relationship_id=rel_id,
+        event_id=media_id,
+        payload_type="SECONDARY_MEDIA_BLOB",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    return {
+        "relationship_id": rel_id,
+        "media_id": media_id,
+        "status": "READY",
+        "byte_size": len(raw),
+    }
+
+
+@app.get("/v1/secondary/media/download/{media_id}")
+async def download_secondary_encrypted_media(
+    media_id: str,
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", f"/v1/secondary/media/download/{media_id}", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    current = now_ms()
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
+        if rel["secondary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may download secondary backup blobs")
+        row = conn.execute(
+            """
+            SELECT mime_type, file_name, nonce, authentication_tag,
+                   ciphertext_sha256, key_epoch, blob_path, expires_at
+            FROM secondary_media_blobs
+            WHERE relationship_id = ? AND media_id = ?
+            """,
+            (rel_id, media_id),
+        ).fetchone()
+
+    if not row or not row["blob_path"]:
+        raise RelayError(404, "INVALID_EVENT", "Requested backup media not found")
+    if row["expires_at"] <= current:
+        raise RelayError(410, "EXPIRED_EVENT", "Requested backup media expired")
+    blob_file = Path(row["blob_path"])
+    if not blob_file.exists():
+        raise RelayError(404, "INVALID_EVENT", "Backup media blob missing on relay")
+
+    payload = blob_file.read_bytes()
+    safe_name = (row["file_name"] or f"media_{media_id}").encode("ascii", "replace").decode("ascii")
+    safe_mime = (row["mime_type"] or "application/octet-stream").encode("ascii", "replace").decode("ascii")
+    headers = {
+        "X-Media-Nonce": row["nonce"] or "",
+        "X-Media-Tag": row["authentication_tag"] or "",
+        "X-Media-Sha256": row["ciphertext_sha256"] or "",
+        "X-Media-Key-Epoch": str(row["key_epoch"] or 1),
+        "X-Media-Mime": safe_mime,
+        "X-Media-Name": safe_name,
+    }
+    return Response(content=payload, media_type="application/octet-stream", headers=headers)
+
+
+# ---------------------------------------------------------------------------
 # Auto-Discovery & Instant Tap-to-Pair Endpoints
 # ---------------------------------------------------------------------------
 
@@ -3151,21 +3468,24 @@ async def discovery_announce(request: Request):
 
     current = now_ms()
     fp = fingerprint_from_pubkey(req.identity_public_key)
+    perms_int = 1 if req.permissions_ready else 0
     with db_tx() as conn:
         conn.execute(
             """
             INSERT INTO discovered_devices (
-                device_id, device_name, role, identity_public_key, fingerprint, online, last_seen_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                device_id, device_name, role, identity_public_key, fingerprint, online,
+                permissions_ready, last_seen_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
             ON CONFLICT(device_id) DO UPDATE SET
                 device_name=excluded.device_name,
                 role=excluded.role,
                 identity_public_key=excluded.identity_public_key,
                 fingerprint=excluded.fingerprint,
                 online=1,
+                permissions_ready=excluded.permissions_ready,
                 last_seen_at=excluded.last_seen_at
             """,
-            (req.device_id, req.device_name[:48], req.role, req.identity_public_key, fp, current, current),
+            (req.device_id, req.device_name[:48], req.role, req.identity_public_key, fp, perms_int, current, current),
         )
 
     await discovery_hub.broadcast_devices_to_all()
@@ -3216,12 +3536,32 @@ async def discovery_pair_request(request: Request):
     expires_at = current + PAIRING_TTL_MS
 
     with db_tx() as conn:
+        if not bool(req.initiator_permissions_ready):
+            raise RelayError(
+                403,
+                "PERMISSIONS_REQUIRED",
+                "Allow all required permissions on this device before pairing",
+            )
+        conn.execute(
+            "UPDATE discovered_devices SET permissions_ready = 1, last_seen_at = ? WHERE device_id = ?",
+            (current, req.initiator_device_id),
+        )
+
+        target = conn.execute(
+            "SELECT device_id, device_name, role, permissions_ready FROM discovered_devices WHERE device_id = ?",
+            (req.target_device_id,),
+        ).fetchone()
+        if not target:
+            raise RelayError(404, "INVALID_DESTINATION", "Target device is not connected to discovery")
+
         # Check for simultaneous reverse request -> auto-match cleanly
         reverse = conn.execute(
             """
-            SELECT * FROM discovery_pair_requests
-            WHERE initiator_device_id = ? AND target_device_id = ? AND status = 'PENDING' AND expires_at > ?
-            ORDER BY created_at DESC LIMIT 1
+            SELECT r.*, COALESCE(d.permissions_ready, 0) AS initiator_permissions_ready
+            FROM discovery_pair_requests r
+            LEFT JOIN discovered_devices d ON d.device_id = r.initiator_device_id
+            WHERE r.initiator_device_id = ? AND r.target_device_id = ? AND r.status = 'PENDING' AND r.expires_at > ?
+            ORDER BY r.created_at DESC LIMIT 1
             """,
             (req.target_device_id, req.initiator_device_id, current),
         ).fetchone()
@@ -3234,13 +3574,6 @@ async def discovery_pair_request(request: Request):
                 "expires_at": reverse["expires_at"],
                 "matched_request": _format_incoming_pair_request(reverse),
             }
-
-        target = conn.execute(
-            "SELECT device_id, device_name, role FROM discovered_devices WHERE device_id = ?",
-            (req.target_device_id,),
-        ).fetchone()
-        if not target:
-            raise RelayError(404, "INVALID_DESTINATION", "Target device is not connected to discovery")
 
         # Mark any older pending request between same pair as expired
         conn.execute(
@@ -3289,7 +3622,7 @@ async def discovery_pair_request(request: Request):
             req.target_device_id,
             {
                 "type": "PAIR_INCOMING",
-                "request": _format_incoming_pair_request(created_row),
+                "request": _format_incoming_pair_request(created_row, initiator_permissions_ready=True),
                 "timestamp": current,
             },
         )
@@ -3336,6 +3669,17 @@ async def discovery_pair_accept(request: Request):
             raise RelayError(410, "EXPIRED_EVENT", "Pairing request expired")
         if row["status"] != "PENDING":
             raise RelayError(409, "INVALID_EVENT", f"Pairing request already {row['status']}")
+
+        if not bool(req.acceptor_permissions_ready):
+            raise RelayError(
+                403,
+                "PERMISSIONS_REQUIRED",
+                "Allow all required permissions on this device before pairing",
+            )
+        conn.execute(
+            "UPDATE discovered_devices SET permissions_ready = 1, last_seen_at = ? WHERE device_id = ?",
+            (current, req.acceptor_device_id),
+        )
 
         assigned_primary = row["assigned_primary_device_id"]
         assigned_secondary = row["assigned_secondary_device_id"]
@@ -3611,6 +3955,8 @@ async def discovery_websocket_endpoint(websocket: WebSocket):
     role = websocket.query_params.get("role") or "PRIMARY"
     if role not in ("PRIMARY", "SECONDARY"):
         role = "PRIMARY"
+    perms_param = (websocket.query_params.get("permissions_ready") or "0").strip().lower()
+    permissions_ready = 1 if perms_param in ("1", "true", "yes") else 0
 
     await websocket.accept()
     current = now_ms()
@@ -3619,17 +3965,19 @@ async def discovery_websocket_endpoint(websocket: WebSocket):
         conn.execute(
             """
             INSERT INTO discovered_devices (
-                device_id, device_name, role, identity_public_key, fingerprint, online, last_seen_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                device_id, device_name, role, identity_public_key, fingerprint, online,
+                permissions_ready, last_seen_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
             ON CONFLICT(device_id) DO UPDATE SET
                 device_name=excluded.device_name,
                 role=excluded.role,
                 identity_public_key=excluded.identity_public_key,
                 fingerprint=excluded.fingerprint,
                 online=1,
+                permissions_ready=excluded.permissions_ready,
                 last_seen_at=excluded.last_seen_at
             """,
-            (dev_id, device_name, role, pubkey, fp, current, current),
+            (dev_id, device_name, role, pubkey, fp, permissions_ready, current, current),
         )
 
     discovery_hub.register(dev_id, websocket)
@@ -3687,12 +4035,18 @@ async def discovery_websocket_endpoint(websocket: WebSocket):
                 new_role = str(frame.get("role") or role)
                 if new_role not in ("PRIMARY", "SECONDARY"):
                     new_role = role
+                if "permissions_ready" in frame:
+                    permissions_ready = 1 if bool(frame.get("permissions_ready")) else 0
                 device_name = new_name
                 role = new_role
                 with db_tx() as conn:
                     conn.execute(
-                        "UPDATE discovered_devices SET device_name = ?, role = ?, online = 1, last_seen_at = ? WHERE device_id = ?",
-                        (new_name, new_role, now, dev_id),
+                        """
+                        UPDATE discovered_devices
+                        SET device_name = ?, role = ?, online = 1, permissions_ready = ?, last_seen_at = ?
+                        WHERE device_id = ?
+                        """,
+                        (new_name, new_role, permissions_ready, now, dev_id),
                     )
                 await discovery_hub.broadcast_devices_to_all()
     except WebSocketDisconnect:
