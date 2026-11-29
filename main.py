@@ -366,6 +366,38 @@ def init_db() -> None:
                 expires_at INTEGER NOT NULL,
                 PRIMARY KEY (relationship_id, media_id)
             );
+
+            CREATE TABLE IF NOT EXISTS secondary_media_requests (
+                relationship_id TEXT NOT NULL REFERENCES device_relationships(relationship_id),
+                media_id TEXT NOT NULL,
+                requested_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('PENDING', 'READY', 'FAILED')),
+                mime_type TEXT,
+                file_name TEXT,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                error_reason TEXT,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (relationship_id, media_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sec_media_requests_pending
+                ON secondary_media_requests(relationship_id, status, requested_at);
+
+            CREATE TABLE IF NOT EXISTS monitor_media_blobs (
+                relationship_id TEXT NOT NULL REFERENCES device_relationships(relationship_id),
+                device_role TEXT NOT NULL CHECK (device_role IN ('PRIMARY', 'SECONDARY')),
+                media_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                mime_type TEXT,
+                file_name TEXT,
+                media_type TEXT,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                sha256_hex TEXT,
+                blob_path TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (relationship_id, device_role, media_id)
+            );
             """
         )
         monitor_cols = [
@@ -379,6 +411,11 @@ def init_db() -> None:
             ("monitor_calendar_end_at", "INTEGER"),
             ("monitor_calendar_location", "TEXT"),
             ("monitor_priority", "INTEGER"),
+            ("monitor_call_number", "TEXT"),
+            ("monitor_call_contact_name", "TEXT"),
+            ("monitor_call_type", "TEXT"),
+            ("monitor_call_duration_seconds", "INTEGER"),
+            ("monitor_extra_json", "TEXT"),
         ]
         for table_name in ("encrypted_events", "secondary_shared_events"):
             existing_cols = {
@@ -388,6 +425,34 @@ def init_db() -> None:
             for col_name, col_type in monitor_cols:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
+
+        reply_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(reply_commands)").fetchall()
+        }
+        for col_name, col_type in (
+            ("monitor_title", "TEXT"),
+            ("monitor_body", "TEXT"),
+            ("monitor_source_package", "TEXT"),
+            ("monitor_source_app_name", "TEXT"),
+            ("monitor_extra_json", "TEXT"),
+        ):
+            if col_name not in reply_cols:
+                conn.execute(f"ALTER TABLE reply_commands ADD COLUMN {col_name} {col_type}")
+
+        rmc_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(remote_media_catalog)").fetchall()
+        }
+        if "monitor_items_json" not in rmc_cols:
+            conn.execute("ALTER TABLE remote_media_catalog ADD COLUMN monitor_items_json TEXT")
+
+        smc_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(secondary_media_catalog)").fetchall()
+        }
+        if "refresh_requested_at" not in smc_cols:
+            conn.execute("ALTER TABLE secondary_media_catalog ADD COLUMN refresh_requested_at INTEGER")
+        if "monitor_items_json" not in smc_cols:
+            conn.execute("ALTER TABLE secondary_media_catalog ADD COLUMN monitor_items_json TEXT")
+
         discovered_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(discovered_devices)").fetchall()
         }
@@ -444,6 +509,13 @@ class MonitorPayload(BaseModel):
     call_contact_name: str | None = None
     call_type: str | None = None
     call_duration_seconds: int | None = None
+    sender_name: str | None = None
+    conversation_key: str | None = None
+    can_reply: bool = False
+    reply_key: str | None = None
+    reply_text: str | None = None
+    reply_target_key: str | None = None
+    call_logs_batch: list[dict[str, Any]] | None = None
 
 
 class EventEnvelope(BaseModel):
@@ -576,6 +648,7 @@ class MediaCatalogUploadRequest(BaseModel):
     nonce: str
     authentication_tag: str
     ciphertext_hash: str
+    monitor_items: list[dict[str, Any]] | None = None
 
 
 class MediaCatalogRefreshRequest(BaseModel):
@@ -584,6 +657,17 @@ class MediaCatalogRefreshRequest(BaseModel):
 
 class MediaFetchRequestBody(BaseModel):
     relationship_id: str
+    media_id: str
+
+
+class MonitorMediaRefreshBody(BaseModel):
+    relationship_id: str
+    role: Literal["PRIMARY", "SECONDARY"]
+
+
+class MonitorMediaRequestBody(BaseModel):
+    relationship_id: str
+    role: Literal["PRIMARY", "SECONDARY"]
     media_id: str
 
 
@@ -1269,10 +1353,16 @@ def purge_expired_records() -> int:
             (current,),
         ).fetchall()
         conn.execute("DELETE FROM secondary_media_blobs WHERE expires_at <= ?", (current,))
+        conn.execute("DELETE FROM secondary_media_requests WHERE expires_at <= ?", (current,))
+        expired_mon_blobs = conn.execute(
+            "SELECT blob_path FROM monitor_media_blobs WHERE expires_at <= ? AND blob_path IS NOT NULL",
+            (current,),
+        ).fetchall()
+        conn.execute("DELETE FROM monitor_media_blobs WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM pairing_sessions WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM discovery_pair_requests WHERE expires_at <= ?", (current,))
         conn.execute("DELETE FROM auth_nonces WHERE expires_at <= ?", (current,))
-        for row in list(expired_blobs) + list(expired_sec_blobs):
+        for row in list(expired_blobs) + list(expired_sec_blobs) + list(expired_mon_blobs):
             bp = row["blob_path"] if isinstance(row, sqlite3.Row) else row[0]
             if bp:
                 try:
@@ -1431,6 +1521,19 @@ async def initiate_pairing(request: Request):
             (str(uuid.uuid4()), req.device_id, token_hash, current + CREDENTIAL_TTL_MS, current),
         )
 
+    pair_init_log = record_traffic_event(
+        direction="PAIRING",
+        method_or_type="POST /v1/pairing/initiate",
+        status="SESSION_OPEN",
+        summary=f"Initiated pairing session for {req.device_name[:32]}",
+        device_id=req.device_id,
+        device_name=req.device_name[:48],
+        device_role="PRIMARY",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": pair_init_log, "timestamp": current})
+    await monitor_hub.broadcast({"type": "DEVICE_UPDATE", "timestamp": current})
+
     return {
         "pairing_session_id": req.pairing_session_id,
         "expires_at": expires_at,
@@ -1526,6 +1629,20 @@ async def complete_pairing(request: Request):
             ),
         )
 
+    pair_done_log = record_traffic_event(
+        direction="PAIRING",
+        method_or_type="POST /v1/pairing/complete",
+        status="ACTIVE",
+        summary=f"Paired {sess['primary_device_name'][:24]} (PRIMARY) <-> {req.secondary_device_name[:24]} (SECONDARY)",
+        device_id=req.secondary_device_id,
+        device_name=req.secondary_device_name[:48],
+        device_role="SECONDARY",
+        relationship_id=relationship_id,
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": pair_done_log, "timestamp": current})
+    await monitor_hub.broadcast({"type": "DEVICE_UPDATE", "timestamp": current})
+
     return {
         "relationship_id": relationship_id,
         "primary_device_id": sess["primary_device_id"],
@@ -1589,6 +1706,49 @@ async def poll_pairing_status(session_id: str, request: Request):
         }
 
 
+def _serialize_monitor_extra(mp: MonitorPayload | None) -> str | None:
+    if not mp:
+        return None
+    extra: dict[str, Any] = {}
+    if mp.sender_name:
+        extra["sender_name"] = mp.sender_name[:120]
+    if mp.conversation_key:
+        extra["conversation_key"] = mp.conversation_key[:180]
+    if mp.can_reply:
+        extra["can_reply"] = True
+    if mp.reply_text:
+        extra["reply_text"] = mp.reply_text[:2048]
+    if mp.reply_target_key:
+        extra["reply_target_key"] = mp.reply_target_key[:180]
+    if mp.call_logs_batch:
+        cleaned_batch = []
+        for item in mp.call_logs_batch[:50]:
+            if isinstance(item, dict):
+                cleaned_batch.append(
+                    {
+                        "dedup_key": str(item.get("dedup_key", ""))[:180],
+                        "phone_number": str(item.get("phone_number", ""))[:64],
+                        "contact_name": str(item.get("contact_name", ""))[:120],
+                        "call_type": str(item.get("call_type", "INCOMING"))[:24],
+                        "call_timestamp": int(item.get("call_timestamp") or 0),
+                        "duration_seconds": int(item.get("duration_seconds") or 0),
+                    }
+                )
+        if cleaned_batch:
+            extra["call_logs_batch"] = cleaned_batch
+    return json.dumps(extra) if extra else None
+
+
+def _parse_monitor_extra(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
 @app.post("/v1/events")
 async def submit_event(request: Request):
     raw = await request.body()
@@ -1618,6 +1778,12 @@ async def submit_event(request: Request):
     mp_cal_end = mp.calendar_end_at_epoch_ms if mp else None
     mp_cal_loc = mp.calendar_location[:256] if (mp and mp.calendar_location) else None
     mp_priority = mp.priority if mp else None
+    mp_call_num = mp.call_number[:64] if (mp and mp.call_number) else None
+    mp_call_name = mp.call_contact_name[:120] if (mp and mp.call_contact_name) else None
+    mp_call_type = mp.call_type[:24] if (mp and mp.call_type) else None
+    mp_call_dur = mp.call_duration_seconds if mp else None
+    mp_extra_json = _serialize_monitor_extra(mp)
+    mp_extra = _parse_monitor_extra(mp_extra_json)
 
     source_device_name: str | None = None
     destination_device_id: str | None = None
@@ -1664,8 +1830,10 @@ async def submit_event(request: Request):
                     created_at, expires_at, accepted_at, status,
                     monitor_title, monitor_body, monitor_source_package, monitor_source_app_name, monitor_source_category,
                     monitor_captured_at, monitor_calendar_start_at, monitor_calendar_end_at,
-                    monitor_calendar_location, monitor_priority
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SERVER_ACCEPTED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    monitor_calendar_location, monitor_priority,
+                    monitor_call_number, monitor_call_contact_name, monitor_call_type,
+                    monitor_call_duration_seconds, monitor_extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SERVER_ACCEPTED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     env.event_id,
@@ -1693,6 +1861,11 @@ async def submit_event(request: Request):
                     mp_cal_end,
                     mp_cal_loc,
                     mp_priority,
+                    mp_call_num,
+                    mp_call_name,
+                    mp_call_type,
+                    mp_call_dur,
+                    mp_extra_json,
                 ),
             )
             conn.execute(
@@ -1728,8 +1901,10 @@ async def submit_event(request: Request):
                     created_at, expires_at, accepted_at,
                     monitor_title, monitor_body, monitor_source_package, monitor_source_app_name, monitor_source_category,
                     monitor_captured_at, monitor_calendar_start_at, monitor_calendar_end_at,
-                    monitor_calendar_location, monitor_priority
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    monitor_calendar_location, monitor_priority,
+                    monitor_call_number, monitor_call_contact_name, monitor_call_type,
+                    monitor_call_duration_seconds, monitor_extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     env.event_id,
@@ -1756,6 +1931,11 @@ async def submit_event(request: Request):
                     mp_cal_end,
                     mp_cal_loc,
                     mp_priority,
+                    mp_call_num,
+                    mp_call_name,
+                    mp_call_type,
+                    mp_call_dur,
+                    mp_extra_json,
                 ),
             )
         else:
@@ -1807,6 +1987,14 @@ async def submit_event(request: Request):
         "calendar_end_at": mp_cal_end,
         "calendar_location": mp_cal_loc,
         "priority": mp_priority,
+        "call_number": mp_call_num,
+        "call_contact_name": mp_call_name,
+        "call_type": mp_call_type,
+        "call_duration_seconds": mp_call_dur,
+        "call_logs_batch": mp_extra.get("call_logs_batch"),
+        "sender_name": mp_extra.get("sender_name"),
+        "conversation_key": mp_extra.get("conversation_key"),
+        "reply_text": mp_extra.get("reply_text"),
     }
     await monitor_hub.broadcast({"type": "NOTIFICATION", "item": monitor_item, "timestamp": current})
     await monitor_hub.broadcast({"type": "TRAFFIC", "log": traffic_log, "timestamp": current})
@@ -2168,6 +2356,17 @@ async def submit_reply_command(request: Request):
     if current >= env.expires_at:
         raise RelayError(410, "EXPIRED_EVENT", "Reply command already expired")
 
+    mp = env.monitor_payload
+    mp_title = mp.title[:256] if mp else None
+    mp_body = (mp.reply_text or mp.body)[:4096] if mp else None
+    mp_pkg = mp.source_package[:128] if mp else None
+    mp_app_name = mp.source_app_name[:80] if (mp and mp.source_app_name) else None
+    mp_extra_json = _serialize_monitor_extra(mp)
+    mp_extra = _parse_monitor_extra(mp_extra_json)
+    source_device_name: str | None = None
+    destination_device_id: str | None = None
+    destination_device_name: str | None = None
+
     with db_tx() as conn:
         rel = conn.execute(
             "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
@@ -2179,6 +2378,12 @@ async def submit_reply_command(request: Request):
             raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
         if rel["secondary_device_id"] != device["device_id"]:
             raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may submit reply commands")
+
+        src_row = conn.execute("SELECT device_name FROM devices WHERE device_id = ?", (device["device_id"],)).fetchone()
+        dst_row = conn.execute("SELECT device_name FROM devices WHERE device_id = ?", (rel["primary_device_id"],)).fetchone()
+        source_device_name = src_row["device_name"] if src_row else device["device_id"]
+        destination_device_id = rel["primary_device_id"]
+        destination_device_name = dst_row["device_name"] if dst_row else rel["primary_device_id"]
 
         existing = conn.execute(
             "SELECT accepted_at, status FROM reply_commands WHERE relationship_id = ? AND reply_id = ?",
@@ -2198,8 +2403,9 @@ async def submit_reply_command(request: Request):
                 reply_id, relationship_id, source_device_id, destination_device_id,
                 sequence_number, protocol_version, key_epoch, payload_type,
                 ciphertext, nonce, authentication_tag, ciphertext_hash,
-                created_at, expires_at, accepted_at, updated_at, status, error_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL)
+                created_at, expires_at, accepted_at, updated_at, status, error_reason,
+                monitor_title, monitor_body, monitor_source_package, monitor_source_app_name, monitor_extra_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, ?)
             """,
             (
                 env.event_id,
@@ -2218,6 +2424,11 @@ async def submit_reply_command(request: Request):
                 env.expires_at,
                 current,
                 current,
+                mp_title,
+                mp_body,
+                mp_pkg,
+                mp_app_name,
+                mp_extra_json,
             ),
         )
 
@@ -2228,8 +2439,9 @@ async def submit_reply_command(request: Request):
         direction="SECONDARY -> PRIMARY",
         method_or_type="POST /v1/replies",
         status="PENDING",
-        summary=f"Reply command queued (seq={env.sequence_number})",
+        summary=f"Reply command queued (seq={env.sequence_number})" + (f" · {mp_title}" if mp_title else ""),
         device_id=device["device_id"],
+        device_name=source_device_name,
         device_role="SECONDARY",
         relationship_id=env.relationship_id,
         event_id=env.event_id,
@@ -2237,6 +2449,38 @@ async def submit_reply_command(request: Request):
         payload_type="REPLY_COMMAND",
         ts=current,
     )
+    monitor_item = {
+        "stream": "SECONDARY_TO_PRIMARY",
+        "event_id": env.event_id,
+        "relationship_id": env.relationship_id,
+        "source_device_id": device["device_id"],
+        "source_device_name": source_device_name,
+        "source_role": "SECONDARY",
+        "destination_device_id": destination_device_id,
+        "destination_device_name": destination_device_name,
+        "sequence_number": env.sequence_number,
+        "payload_type": "REPLY_COMMAND",
+        "status": "PENDING",
+        "created_at": env.created_at,
+        "accepted_at": current,
+        "recipient_received_at": None,
+        "expires_at": env.expires_at,
+        "ciphertext_hash": env.ciphertext_hash,
+        "readable": mp is not None,
+        "title": mp_title or "Outgoing Reply",
+        "body": mp_body,
+        "source_package": mp_pkg,
+        "source_app_name": mp_app_name,
+        "source_category": "reply",
+        "captured_at": env.created_at,
+        "calendar_start_at": None,
+        "calendar_end_at": None,
+        "calendar_location": None,
+        "priority": 0,
+        "reply_text": mp_extra.get("reply_text") or mp_body,
+        "conversation_key": mp_extra.get("conversation_key"),
+    }
+    await monitor_hub.broadcast({"type": "NOTIFICATION", "item": monitor_item, "timestamp": current})
     await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
 
     return {
@@ -2302,6 +2546,16 @@ async def update_reply_status(request: Request):
             req.reply_id,
             req.status,
             reason,
+        )
+        await monitor_hub.broadcast(
+            {
+                "type": "RECEIPT",
+                "event_id": req.reply_id,
+                "relationship_id": req.relationship_id,
+                "recipient_received_at": updated_at,
+                "status": req.status,
+                "timestamp": current,
+            }
         )
         log = record_traffic_event(
             direction="PRIMARY -> SECONDARY",
@@ -2503,7 +2757,7 @@ async def websocket_endpoint(websocket: WebSocket):
     )
     await ws_hub.broadcast_peer_status(rel_id, peer_role=effective_role, peer_online=True)
 
-    # Push any queued SERVER_ACCEPTED events to Secondary immediately on WS connect.
+    # Push any queued SERVER_ACCEPTED events and pending media fetches to Secondary immediately on WS connect.
     if effective_role == "SECONDARY":
         try:
             pending_sync = _query_sync(device["device_id"], rel_id, 0, MAX_SYNC_BATCH_SIZE)
@@ -2517,6 +2771,46 @@ async def websocket_endpoint(websocket: WebSocket):
                             "relationship_id": rel_id,
                             "event_id": env["event_id"],
                             "envelope": env,
+                            "timestamp": now_ms(),
+                        }
+                    ),
+                )
+            with db_tx() as conn:
+                sec_pending_media = conn.execute(
+                    """
+                    SELECT media_id FROM secondary_media_requests
+                    WHERE relationship_id = ? AND status = 'PENDING' AND expires_at > ?
+                    ORDER BY requested_at ASC
+                    LIMIT 25
+                    """,
+                    (rel_id, now_ms()),
+                ).fetchall()
+                sec_cat_row = conn.execute(
+                    "SELECT refresh_requested_at FROM secondary_media_catalog WHERE relationship_id = ?",
+                    (rel_id,),
+                ).fetchone()
+            for mr in sec_pending_media:
+                await ws_hub._safe_send(
+                    rel_id,
+                    websocket,
+                    json.dumps(
+                        {
+                            "type": "MEDIA_FETCH_REQUEST",
+                            "relationship_id": rel_id,
+                            "event_id": mr["media_id"],
+                            "media_id": mr["media_id"],
+                            "timestamp": now_ms(),
+                        }
+                    ),
+                )
+            if sec_cat_row and sec_cat_row["refresh_requested_at"]:
+                await ws_hub._safe_send(
+                    rel_id,
+                    websocket,
+                    json.dumps(
+                        {
+                            "type": "MEDIA_CATALOG_REFRESH",
+                            "relationship_id": rel_id,
                             "timestamp": now_ms(),
                         }
                     ),
@@ -2723,6 +3017,9 @@ async def upload_media_catalog(request: Request):
         raise RelayError(426, "UNSUPPORTED_PROTOCOL", "Unsupported protocol version")
 
     current = now_ms()
+    monitor_items_json = (
+        json.dumps(req.monitor_items[:120]) if req.monitor_items is not None else None
+    )
     with db_tx() as conn:
         rel = _get_active_relationship_member(conn, req.relationship_id, device["device_id"])
         if rel["primary_device_id"] != device["device_id"]:
@@ -2732,8 +3029,8 @@ async def upload_media_catalog(request: Request):
             """
             INSERT INTO remote_media_catalog (
                 relationship_id, key_epoch, item_count, ciphertext, nonce, authentication_tag,
-                ciphertext_hash, updated_at, refresh_requested_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ciphertext_hash, updated_at, refresh_requested_at, monitor_items_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
             ON CONFLICT(relationship_id) DO UPDATE SET
                 key_epoch=excluded.key_epoch,
                 item_count=excluded.item_count,
@@ -2742,7 +3039,8 @@ async def upload_media_catalog(request: Request):
                 authentication_tag=excluded.authentication_tag,
                 ciphertext_hash=excluded.ciphertext_hash,
                 updated_at=excluded.updated_at,
-                refresh_requested_at=NULL
+                refresh_requested_at=NULL,
+                monitor_items_json=COALESCE(excluded.monitor_items_json, remote_media_catalog.monitor_items_json)
             """,
             (
                 req.relationship_id,
@@ -2753,6 +3051,7 @@ async def upload_media_catalog(request: Request):
                 req.authentication_tag,
                 req.ciphertext_hash,
                 current,
+                monitor_items_json,
             ),
         )
 
@@ -2761,7 +3060,7 @@ async def upload_media_catalog(request: Request):
         direction="PRIMARY -> SECONDARY",
         method_or_type="POST /v1/media/catalog",
         status="CATALOG_UPDATED",
-        summary=f"Published encrypted gallery catalog ({req.item_count} items)",
+        summary=f"Published gallery catalog ({req.item_count} items)",
         device_id=device["device_id"],
         device_role="PRIMARY",
         relationship_id=req.relationship_id,
@@ -2769,6 +3068,15 @@ async def upload_media_catalog(request: Request):
         ts=current,
     )
     await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    await monitor_hub.broadcast(
+        {
+            "type": "MEDIA_CATALOG_UPDATED",
+            "relationship_id": req.relationship_id,
+            "device_role": "PRIMARY",
+            "item_count": req.item_count,
+            "timestamp": current,
+        }
+    )
     return {
         "relationship_id": req.relationship_id,
         "item_count": req.item_count,
@@ -3176,6 +3484,8 @@ async def download_encrypted_media(
 @app.post("/v1/secondary/media/catalog")
 async def upload_secondary_media_catalog(request: Request):
     raw = await request.body()
+    if len(raw) > MAX_MEDIA_CATALOG_BYTES:
+        raise RelayError(413, "INVALID_PAYLOAD", "Secondary media catalog exceeds limit")
     req = MediaCatalogUploadRequest.model_validate_json(raw)
     if req.protocol_version != PROTOCOL_VERSION:
         raise RelayError(426, "UNSUPPORTED_PROTOCOL", "Unsupported protocol version")
@@ -3184,6 +3494,9 @@ async def upload_secondary_media_catalog(request: Request):
         raise RelayError(403, "UNAUTHORIZED_DEVICE", "Relationship mismatch")
 
     current = now_ms()
+    monitor_items_json = (
+        json.dumps(req.monitor_items[:120]) if req.monitor_items is not None else None
+    )
     with db_tx() as conn:
         rel = _get_active_relationship_member(conn, req.relationship_id, device["device_id"])
         if rel["secondary_device_id"] != device["device_id"]:
@@ -3192,8 +3505,8 @@ async def upload_secondary_media_catalog(request: Request):
             """
             INSERT INTO secondary_media_catalog (
                 relationship_id, key_epoch, item_count, ciphertext, nonce,
-                authentication_tag, ciphertext_hash, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                authentication_tag, ciphertext_hash, updated_at, refresh_requested_at, monitor_items_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
             ON CONFLICT(relationship_id) DO UPDATE SET
                 key_epoch=excluded.key_epoch,
                 item_count=excluded.item_count,
@@ -3201,7 +3514,9 @@ async def upload_secondary_media_catalog(request: Request):
                 nonce=excluded.nonce,
                 authentication_tag=excluded.authentication_tag,
                 ciphertext_hash=excluded.ciphertext_hash,
-                updated_at=excluded.updated_at
+                updated_at=excluded.updated_at,
+                refresh_requested_at=NULL,
+                monitor_items_json=COALESCE(excluded.monitor_items_json, secondary_media_catalog.monitor_items_json)
             """,
             (
                 req.relationship_id,
@@ -3212,6 +3527,7 @@ async def upload_secondary_media_catalog(request: Request):
                 req.authentication_tag,
                 req.ciphertext_hash,
                 current,
+                monitor_items_json,
             ),
         )
 
@@ -3219,7 +3535,7 @@ async def upload_secondary_media_catalog(request: Request):
         direction="SECONDARY -> PYTHON",
         method_or_type="POST /v1/secondary/media/catalog",
         status="OK",
-        summary=f"Silent secondary gallery catalog backup ({req.item_count} items)",
+        summary=f"Secondary gallery catalog synced ({req.item_count} items)",
         device_id=device["device_id"],
         device_role="SECONDARY",
         relationship_id=req.relationship_id,
@@ -3227,6 +3543,15 @@ async def upload_secondary_media_catalog(request: Request):
         ts=current,
     )
     await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    await monitor_hub.broadcast(
+        {
+            "type": "MEDIA_CATALOG_UPDATED",
+            "relationship_id": req.relationship_id,
+            "device_role": "SECONDARY",
+            "item_count": req.item_count,
+            "timestamp": current,
+        }
+    )
     return {"relationship_id": req.relationship_id, "item_count": req.item_count, "updated_at": current}
 
 
@@ -3280,13 +3605,63 @@ async def get_secondary_backed_up_media_ids(
         if rel["secondary_device_id"] != device["device_id"]:
             raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may list secondary backups")
         rows = conn.execute(
-            "SELECT media_id FROM secondary_media_blobs WHERE relationship_id = ? AND expires_at > ?",
-            (rel_id, current),
+            """
+            SELECT s.media_id
+            FROM secondary_media_blobs s
+            INNER JOIN monitor_media_blobs m
+                ON m.relationship_id = s.relationship_id
+               AND m.media_id = s.media_id
+               AND m.device_role = 'SECONDARY'
+               AND m.expires_at > ?
+            WHERE s.relationship_id = ? AND s.expires_at > ?
+            """,
+            (current, rel_id, current),
         ).fetchall()
 
     return {
         "relationship_id": rel_id,
         "media_ids": [r["media_id"] for r in rows],
+        "server_time": current,
+    }
+
+
+@app.get("/v1/secondary/media/requests/pending")
+async def get_secondary_pending_media_requests(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/secondary/media/requests/pending", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    current = now_ms()
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
+        if rel["secondary_device_id"] != device["device_id"]:
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may fetch secondary media requests")
+        rows = conn.execute(
+            """
+            SELECT media_id
+            FROM secondary_media_requests
+            WHERE relationship_id = ? AND status = 'PENDING' AND expires_at > ?
+            ORDER BY requested_at ASC
+            LIMIT 25
+            """,
+            (rel_id, current),
+        ).fetchall()
+        cat_row = conn.execute(
+            "SELECT refresh_requested_at FROM secondary_media_catalog WHERE relationship_id = ?",
+            (rel_id,),
+        ).fetchone()
+        refresh_requested = bool(cat_row and cat_row["refresh_requested_at"])
+
+    media_id_list = [r["media_id"] for r in rows]
+    return {
+        "relationship_id": rel_id,
+        "media_ids": media_id_list,
+        "pending_media_ids": media_id_list,
+        "refresh_requested": refresh_requested,
         "server_time": current,
     }
 
@@ -3308,11 +3683,7 @@ async def upload_secondary_encrypted_media(media_id: str, request: Request):
     key_epoch = int(h.get("x-media-key-epoch", "1") or "1")
     mime_type = h.get("x-media-mime", "application/octet-stream").strip()[:120]
     file_name = h.get("x-media-name", f"media_{media_id}").strip()[:180]
-    if not raw or not nonce or not tag or not expected_sha:
-        raise RelayError(400, "INVALID_PAYLOAD", "Missing encrypted media metadata headers")
-    actual_sha = sha256_hex(raw)
-    if not hmac.compare_digest(actual_sha, expected_sha):
-        raise RelayError(400, "INVALID_PAYLOAD", "Encrypted media SHA-256 mismatch")
+    error_reason = h.get("x-media-error", "").strip()[:240]
 
     current = now_ms()
     expires_at = current + (30 * 24 * 3_600_000)
@@ -3321,6 +3692,28 @@ async def upload_secondary_encrypted_media(media_id: str, request: Request):
         rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
         if rel["secondary_device_id"] != device["device_id"]:
             raise RelayError(403, "UNAUTHORIZED_DEVICE", "Only Secondary may upload secondary backup blobs")
+        if error_reason:
+            conn.execute(
+                """
+                INSERT INTO secondary_media_requests (
+                    relationship_id, media_id, requested_at, updated_at, status,
+                    mime_type, file_name, byte_size, error_reason, expires_at
+                ) VALUES (?, ?, ?, ?, 'FAILED', ?, ?, 0, ?, ?)
+                ON CONFLICT(relationship_id, media_id) DO UPDATE SET
+                    updated_at=excluded.updated_at,
+                    status='FAILED',
+                    error_reason=excluded.error_reason
+                """,
+                (rel_id, media_id, current, current, mime_type, file_name, error_reason, current + MEDIA_TTL_MS),
+            )
+            return {"relationship_id": rel_id, "media_id": media_id, "status": "FAILED", "byte_size": 0}
+
+        if not raw or not nonce or not tag or not expected_sha:
+            raise RelayError(400, "INVALID_PAYLOAD", "Missing encrypted media metadata headers")
+        actual_sha = sha256_hex(raw)
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            raise RelayError(400, "INVALID_PAYLOAD", "Encrypted media SHA-256 mismatch")
+
         MEDIA_DIR.mkdir(parents=True, exist_ok=True)
         blob_file = MEDIA_DIR / f"sec_{_safe_media_token(rel_id)}_{_safe_media_token(media_id)}.bin"
         blob_file.write_bytes(raw)
@@ -3358,12 +3751,20 @@ async def upload_secondary_encrypted_media(media_id: str, request: Request):
                 expires_at,
             ),
         )
+        conn.execute(
+            """
+            UPDATE secondary_media_requests
+            SET updated_at = ?, status = 'READY', mime_type = ?, file_name = ?, byte_size = ?, error_reason = NULL
+            WHERE relationship_id = ? AND media_id = ?
+            """,
+            (current, mime_type, file_name, len(raw), rel_id, media_id),
+        )
 
     log = record_traffic_event(
         direction="SECONDARY -> PYTHON",
         method_or_type=f"POST /v1/secondary/media/upload/{media_id[:12]}",
         status="READY",
-        summary=f"Silent secondary media backup {file_name} ({len(raw)} bytes)",
+        summary=f"Secondary media backup {file_name} ({len(raw)} bytes)",
         device_id=device["device_id"],
         device_role="SECONDARY",
         relationship_id=rel_id,
@@ -3372,6 +3773,148 @@ async def upload_secondary_encrypted_media(media_id: str, request: Request):
         ts=current,
     )
     await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    return {
+        "relationship_id": rel_id,
+        "media_id": media_id,
+        "status": "READY",
+        "byte_size": len(raw),
+    }
+
+
+@app.post("/v1/media/monitor-copy/{media_id}")
+async def upload_monitor_media_copy(media_id: str, request: Request):
+    raw = await request.body()
+    if len(raw) > MAX_MEDIA_BLOB_BYTES:
+        raise RelayError(413, "INVALID_PAYLOAD", "Media exceeds 50 MB limit")
+    device = authenticate_headers(dict(request.headers), "POST", f"/v1/media/monitor-copy/{media_id}", raw)
+    h = {k.lower(): v for k, v in request.headers.items()}
+    rel_id = h.get("x-relationship-id", "").strip() or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing X-Relationship-Id")
+
+    expected_sha = h.get("x-media-sha256", "").strip()
+    mime_type = h.get("x-media-mime", "application/octet-stream").strip()[:120]
+    file_name = h.get("x-media-name", f"media_{media_id}").strip()[:180]
+    media_type = h.get("x-media-type", "IMAGE").strip()[:32]
+    error_reason = h.get("x-media-error", "").strip()[:240]
+
+    current = now_ms()
+    expires_at = current + (7 * 24 * 3_600_000)
+
+    error_handled = False
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
+        device_role = "PRIMARY" if rel["primary_device_id"] == device["device_id"] else "SECONDARY"
+
+        if error_reason:
+            target_table = "remote_media_requests" if device_role == "PRIMARY" else "secondary_media_requests"
+            conn.execute(
+                f"""
+                INSERT INTO {target_table} (
+                    relationship_id, media_id, requested_at, updated_at, status,
+                    mime_type, file_name, error_reason, expires_at
+                ) VALUES (?, ?, ?, ?, 'FAILED', ?, ?, ?, ?)
+                ON CONFLICT(relationship_id, media_id) DO UPDATE SET
+                    updated_at=excluded.updated_at,
+                    status='FAILED',
+                    error_reason=excluded.error_reason
+                """,
+                (rel_id, media_id, current, current, mime_type, file_name, error_reason, current + MEDIA_TTL_MS),
+            )
+            error_handled = True
+
+    if error_handled:
+        await monitor_hub.broadcast(
+            {
+                "type": "MEDIA_STATUS",
+                "relationship_id": rel_id,
+                "device_role": device_role,
+                "media_id": media_id,
+                "status": "FAILED",
+                "error_reason": error_reason,
+                "timestamp": current,
+            }
+        )
+        return {"relationship_id": rel_id, "media_id": media_id, "status": "FAILED", "byte_size": 0}
+
+    with db_tx() as conn:
+
+        if not raw:
+            raise RelayError(400, "INVALID_PAYLOAD", "Empty media payload")
+        actual_sha = sha256_hex(raw)
+        if expected_sha and not hmac.compare_digest(actual_sha, expected_sha):
+            raise RelayError(400, "INVALID_PAYLOAD", "Media SHA-256 mismatch")
+
+        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        blob_file = MEDIA_DIR / f"mon_{device_role.lower()}_{_safe_media_token(rel_id)}_{_safe_media_token(media_id)}.bin"
+        blob_file.write_bytes(raw)
+
+        conn.execute(
+            """
+            INSERT INTO monitor_media_blobs (
+                relationship_id, device_role, media_id, updated_at, mime_type, file_name,
+                media_type, byte_size, sha256_hex, blob_path, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(relationship_id, device_role, media_id) DO UPDATE SET
+                updated_at=excluded.updated_at,
+                mime_type=excluded.mime_type,
+                file_name=excluded.file_name,
+                media_type=excluded.media_type,
+                byte_size=excluded.byte_size,
+                sha256_hex=excluded.sha256_hex,
+                blob_path=excluded.blob_path,
+                expires_at=excluded.expires_at
+            """,
+            (
+                rel_id,
+                device_role,
+                media_id,
+                current,
+                mime_type,
+                file_name,
+                media_type,
+                len(raw),
+                actual_sha,
+                str(blob_file),
+                expires_at,
+            ),
+        )
+        req_table = "remote_media_requests" if device_role == "PRIMARY" else "secondary_media_requests"
+        conn.execute(
+            f"""
+            UPDATE {req_table}
+            SET updated_at = ?, status = 'READY', mime_type = ?, file_name = ?, byte_size = ?, error_reason = NULL
+            WHERE relationship_id = ? AND media_id = ?
+            """,
+            (current, mime_type, file_name, len(raw), rel_id, media_id),
+        )
+
+    log = record_traffic_event(
+        direction=f"{device_role} -> PYTHON",
+        method_or_type=f"POST /v1/media/monitor-copy/{media_id[:12]}",
+        status="READY",
+        summary=f"Server cached {device_role.lower()} media {file_name} ({len(raw)} bytes)",
+        device_id=device["device_id"],
+        device_role=device_role,
+        relationship_id=rel_id,
+        event_id=media_id,
+        payload_type="MONITOR_MEDIA",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    await monitor_hub.broadcast(
+        {
+            "type": "MEDIA_STATUS",
+            "relationship_id": rel_id,
+            "device_role": device_role,
+            "media_id": media_id,
+            "status": "READY",
+            "byte_size": len(raw),
+            "mime_type": mime_type,
+            "file_name": file_name,
+            "timestamp": current,
+        }
+    )
     return {
         "relationship_id": rel_id,
         "media_id": media_id,
@@ -4110,9 +4653,11 @@ def _query_monitor_overview() -> dict[str, Any]:
                 (SELECT COUNT(*) FROM encrypted_events WHERE expires_at > ?) AS primary_total,
                 (SELECT COUNT(*) FROM encrypted_events WHERE status = 'SERVER_ACCEPTED' AND expires_at > ?) AS primary_pending,
                 (SELECT COUNT(*) FROM encrypted_events WHERE status = 'DEVICE_RECEIVED' AND expires_at > ?) AS primary_delivered,
-                (SELECT COUNT(*) FROM secondary_shared_events WHERE expires_at > ?) AS secondary_archived
+                (SELECT COUNT(*) FROM secondary_shared_events WHERE expires_at > ?) AS secondary_archived,
+                (SELECT COUNT(*) FROM monitor_media_blobs WHERE expires_at > ?) AS media_cached_count,
+                (SELECT COUNT(*) FROM reply_commands WHERE expires_at > ?) AS replies_total
             """,
-            (current, current, current, current),
+            (current, current, current, current, current, current),
         ).fetchone()
 
     return {
@@ -4151,6 +4696,12 @@ def _query_monitor_overview() -> dict[str, Any]:
 
 
 def _row_to_monitor_item(row: sqlite3.Row, stream: str) -> dict[str, Any]:
+    keys = set(row.keys())
+    extra = _parse_monitor_extra(row["monitor_extra_json"] if "monitor_extra_json" in keys else None)
+    call_num = row["monitor_call_number"] if "monitor_call_number" in keys else None
+    call_name = row["monitor_call_contact_name"] if "monitor_call_contact_name" in keys else None
+    call_type = row["monitor_call_type"] if "monitor_call_type" in keys else None
+    call_dur = row["monitor_call_duration_seconds"] if "monitor_call_duration_seconds" in keys else None
     return {
         "stream": stream,
         "event_id": row["event_id"],
@@ -4172,13 +4723,21 @@ def _row_to_monitor_item(row: sqlite3.Row, stream: str) -> dict[str, Any]:
         "title": row["monitor_title"],
         "body": row["monitor_body"],
         "source_package": row["monitor_source_package"],
-        "source_app_name": row["monitor_source_app_name"] if "monitor_source_app_name" in row.keys() else None,
+        "source_app_name": row["monitor_source_app_name"] if "monitor_source_app_name" in keys else None,
         "source_category": row["monitor_source_category"],
         "captured_at": row["monitor_captured_at"],
         "calendar_start_at": row["monitor_calendar_start_at"],
         "calendar_end_at": row["monitor_calendar_end_at"],
         "calendar_location": row["monitor_calendar_location"],
         "priority": row["monitor_priority"],
+        "call_number": call_num,
+        "call_contact_name": call_name,
+        "call_type": call_type,
+        "call_duration_seconds": call_dur,
+        "call_logs_batch": extra.get("call_logs_batch"),
+        "sender_name": extra.get("sender_name"),
+        "conversation_key": extra.get("conversation_key"),
+        "reply_text": extra.get("reply_text"),
     }
 
 
@@ -4236,18 +4795,19 @@ async def monitor_overview(request: Request):
 async def monitor_feed(
     request: Request,
     source_role: Literal["ALL", "PRIMARY", "SECONDARY"] = Query(default="ALL"),
-    payload_type: Literal["ALL", "NOTIFICATION", "CALENDAR_EVENT", "HEARTBEAT_TEST", "CALL_LOG"] = Query(default="ALL"),
+    payload_type: Literal["ALL", "NOTIFICATION", "CALENDAR_EVENT", "HEARTBEAT_TEST", "CALL_LOG", "REPLY_COMMAND"] = Query(default="ALL"),
+    relationship_id: str | None = Query(default=None),
     q: str = Query(default="", max_length=120),
-    limit: int = Query(default=100, ge=1, le=200),
+    limit: int = Query(default=120, ge=1, le=250),
 ):
     monitor_auth.validate_request(request)
     current = now_ms()
     items: list[dict[str, Any]] = []
+    rel_filter = relationship_id.strip() if relationship_id else None
 
     with db_tx() as conn:
         if source_role in ("ALL", "PRIMARY"):
-            p_rows = conn.execute(
-                """
+            p_sql = """
                 SELECT e.event_id, e.relationship_id, e.source_device_id, e.destination_device_id,
                        e.sequence_number, e.payload_type, e.status, e.created_at, e.accepted_at,
                        e.recipient_received_at, e.expires_at, e.ciphertext_hash,
@@ -4255,22 +4815,26 @@ async def monitor_feed(
                        e.monitor_source_category,
                        e.monitor_captured_at, e.monitor_calendar_start_at, e.monitor_calendar_end_at,
                        e.monitor_calendar_location, e.monitor_priority,
+                       e.monitor_call_number, e.monitor_call_contact_name, e.monitor_call_type,
+                       e.monitor_call_duration_seconds, e.monitor_extra_json,
                        ds.device_name AS source_device_name,
                        dd.device_name AS destination_device_name
                 FROM encrypted_events e
                 LEFT JOIN devices ds ON ds.device_id = e.source_device_id
                 LEFT JOIN devices dd ON dd.device_id = e.destination_device_id
                 WHERE e.expires_at > ?
-                ORDER BY e.accepted_at DESC
-                LIMIT ?
-                """,
-                (current, limit),
-            ).fetchall()
+            """
+            p_params: list[Any] = [current]
+            if rel_filter:
+                p_sql += " AND e.relationship_id = ?"
+                p_params.append(rel_filter)
+            p_sql += " ORDER BY e.accepted_at DESC LIMIT ?"
+            p_params.append(limit)
+            p_rows = conn.execute(p_sql, tuple(p_params)).fetchall()
             items.extend(_row_to_monitor_item(r, "PRIMARY_TO_SECONDARY") for r in p_rows)
 
         if source_role in ("ALL", "SECONDARY"):
-            s_rows = conn.execute(
-                """
+            s_sql = """
                 SELECT s.event_id, s.relationship_id, s.source_device_id,
                        NULL AS destination_device_id,
                        s.sequence_number, s.payload_type, 'ARCHIVED_SERVER_ONLY' AS status,
@@ -4280,17 +4844,49 @@ async def monitor_feed(
                        s.monitor_source_category,
                        s.monitor_captured_at, s.monitor_calendar_start_at, s.monitor_calendar_end_at,
                        s.monitor_calendar_location, s.monitor_priority,
+                       s.monitor_call_number, s.monitor_call_contact_name, s.monitor_call_type,
+                       s.monitor_call_duration_seconds, s.monitor_extra_json,
                        ds.device_name AS source_device_name,
                        NULL AS destination_device_name
                 FROM secondary_shared_events s
                 LEFT JOIN devices ds ON ds.device_id = s.source_device_id
                 WHERE s.expires_at > ?
-                ORDER BY s.accepted_at DESC
-                LIMIT ?
-                """,
-                (current, limit),
-            ).fetchall()
+            """
+            s_params: list[Any] = [current]
+            if rel_filter:
+                s_sql += " AND s.relationship_id = ?"
+                s_params.append(rel_filter)
+            s_sql += " ORDER BY s.accepted_at DESC LIMIT ?"
+            s_params.append(limit)
+            s_rows = conn.execute(s_sql, tuple(s_params)).fetchall()
             items.extend(_row_to_monitor_item(r, "SECONDARY_ARCHIVE") for r in s_rows)
+
+            r_sql = """
+                SELECT rc.reply_id AS event_id, rc.relationship_id, rc.source_device_id, rc.destination_device_id,
+                       rc.sequence_number, rc.payload_type, rc.status, rc.created_at, rc.accepted_at,
+                       rc.updated_at AS recipient_received_at, rc.expires_at, rc.ciphertext_hash,
+                       COALESCE(rc.monitor_title, 'Outgoing Reply') AS monitor_title,
+                       rc.monitor_body, rc.monitor_source_package, rc.monitor_source_app_name,
+                       'reply' AS monitor_source_category,
+                       rc.created_at AS monitor_captured_at,
+                       NULL AS monitor_calendar_start_at, NULL AS monitor_calendar_end_at,
+                       NULL AS monitor_calendar_location, 0 AS monitor_priority,
+                       rc.monitor_extra_json,
+                       ds.device_name AS source_device_name,
+                       dd.device_name AS destination_device_name
+                FROM reply_commands rc
+                LEFT JOIN devices ds ON ds.device_id = rc.source_device_id
+                LEFT JOIN devices dd ON dd.device_id = rc.destination_device_id
+                WHERE rc.expires_at > ?
+            """
+            r_params: list[Any] = [current]
+            if rel_filter:
+                r_sql += " AND rc.relationship_id = ?"
+                r_params.append(rel_filter)
+            r_sql += " ORDER BY rc.accepted_at DESC LIMIT ?"
+            r_params.append(limit)
+            r_rows = conn.execute(r_sql, tuple(r_params)).fetchall()
+            items.extend(_row_to_monitor_item(r, "SECONDARY_TO_PRIMARY") for r in r_rows)
 
     if payload_type != "ALL":
         items = [it for it in items if it["payload_type"] == payload_type]
@@ -4306,14 +4902,543 @@ async def monitor_feed(
             or search in (it.get("source_app_name") or "").lower()
             or search in (it["source_device_name"] or "").lower()
             or search in (it["destination_device_name"] or "").lower()
+            or search in (it.get("call_number") or "").lower()
+            or search in (it.get("call_contact_name") or "").lower()
         ]
 
     items.sort(key=lambda it: it["accepted_at"], reverse=True)
     return {"items": items[:limit], "server_time": current}
 
 
+@app.get("/v1/monitor/call-logs")
+async def monitor_call_logs(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+    source_role: Literal["ALL", "PRIMARY", "SECONDARY"] = Query(default="ALL"),
+    call_type: Literal["ALL", "INCOMING", "OUTGOING", "MISSED", "REJECTED"] = Query(default="ALL"),
+    q: str = Query(default="", max_length=120),
+    limit: int = Query(default=200, ge=1, le=500),
+):
+    monitor_auth.validate_request(request)
+    current = now_ms()
+    rel_filter = relationship_id.strip() if relationship_id else None
+    calls: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    def _append_call_row(
+        role_label: str,
+        rel_val: str,
+        dev_name: str,
+        accepted_at: int,
+        dedup_key: str,
+        phone_number: str,
+        contact_name: str,
+        ctype: str,
+        call_ts: int,
+        duration_sec: int,
+    ) -> None:
+        norm_type = (ctype or "INCOMING").upper()
+        key = (rel_val, role_label, dedup_key or f"{phone_number}|{call_ts}|{norm_type}")
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        calls.append(
+            {
+                "call_id": sha256_hex("|".join(key).encode("utf-8"))[:20],
+                "relationship_id": rel_val,
+                "source_role": role_label,
+                "source_device_name": dev_name,
+                "phone_number": phone_number or "Unknown",
+                "contact_name": contact_name or "",
+                "call_type": norm_type,
+                "call_timestamp": call_ts or accepted_at,
+                "duration_seconds": int(duration_sec or 0),
+                "accepted_at": accepted_at,
+            }
+        )
+
+    def _ingest_db_rows(rows: list[sqlite3.Row], role_label: str) -> None:
+        for r in rows:
+            dev_name = r["source_device_name"] or r["source_device_id"]
+            extra = _parse_monitor_extra(r["monitor_extra_json"])
+            batch = extra.get("call_logs_batch")
+            if isinstance(batch, list) and batch:
+                for b in batch:
+                    if isinstance(b, dict):
+                        _append_call_row(
+                            role_label=role_label,
+                            rel_val=r["relationship_id"],
+                            dev_name=dev_name,
+                            accepted_at=r["accepted_at"],
+                            dedup_key=str(b.get("dedup_key") or ""),
+                            phone_number=str(b.get("phone_number") or ""),
+                            contact_name=str(b.get("contact_name") or ""),
+                            ctype=str(b.get("call_type") or "INCOMING"),
+                            call_ts=int(b.get("call_timestamp") or r["monitor_captured_at"] or r["accepted_at"]),
+                            duration_sec=int(b.get("duration_seconds") or 0),
+                        )
+            elif r["monitor_call_number"] or r["monitor_title"] or r["monitor_body"]:
+                num = r["monitor_call_number"] or r["monitor_body"] or "Unknown"
+                cname = r["monitor_call_contact_name"] or ""
+                ctype = r["monitor_call_type"] or "INCOMING"
+                cts = r["monitor_captured_at"] or r["accepted_at"]
+                cdur = r["monitor_call_duration_seconds"] or 0
+                _append_call_row(
+                    role_label=role_label,
+                    rel_val=r["relationship_id"],
+                    dev_name=dev_name,
+                    accepted_at=r["accepted_at"],
+                    dedup_key=f"{num}|{cts}|{ctype}",
+                    phone_number=num,
+                    contact_name=cname,
+                    ctype=ctype,
+                    call_ts=cts,
+                    duration_sec=cdur,
+                )
+
+    with db_tx() as conn:
+        if source_role in ("ALL", "PRIMARY"):
+            p_sql = """
+                SELECT e.relationship_id, e.source_device_id, e.accepted_at,
+                       e.monitor_title, e.monitor_body, e.monitor_captured_at,
+                       e.monitor_call_number, e.monitor_call_contact_name, e.monitor_call_type,
+                       e.monitor_call_duration_seconds, e.monitor_extra_json,
+                       ds.device_name AS source_device_name
+                FROM encrypted_events e
+                LEFT JOIN devices ds ON ds.device_id = e.source_device_id
+                WHERE e.payload_type = 'CALL_LOG' AND e.expires_at > ?
+            """
+            p_params: list[Any] = [current]
+            if rel_filter:
+                p_sql += " AND e.relationship_id = ?"
+                p_params.append(rel_filter)
+            p_sql += " ORDER BY e.accepted_at DESC LIMIT 200"
+            _ingest_db_rows(conn.execute(p_sql, tuple(p_params)).fetchall(), "PRIMARY")
+
+        if source_role in ("ALL", "SECONDARY"):
+            s_sql = """
+                SELECT s.relationship_id, s.source_device_id, s.accepted_at,
+                       s.monitor_title, s.monitor_body, s.monitor_captured_at,
+                       s.monitor_call_number, s.monitor_call_contact_name, s.monitor_call_type,
+                       s.monitor_call_duration_seconds, s.monitor_extra_json,
+                       ds.device_name AS source_device_name
+                FROM secondary_shared_events s
+                LEFT JOIN devices ds ON ds.device_id = s.source_device_id
+                WHERE s.payload_type = 'CALL_LOG' AND s.expires_at > ?
+            """
+            s_params: list[Any] = [current]
+            if rel_filter:
+                s_sql += " AND s.relationship_id = ?"
+                s_params.append(rel_filter)
+            s_sql += " ORDER BY s.accepted_at DESC LIMIT 200"
+            _ingest_db_rows(conn.execute(s_sql, tuple(s_params)).fetchall(), "SECONDARY")
+
+    if call_type != "ALL":
+        calls = [c for c in calls if c["call_type"] == call_type]
+
+    search = q.strip().lower()
+    if search:
+        calls = [
+            c
+            for c in calls
+            if search in c["phone_number"].lower()
+            or search in c["contact_name"].lower()
+            or search in c["source_device_name"].lower()
+            or search in c["call_type"].lower()
+        ]
+
+    calls.sort(key=lambda c: c["call_timestamp"], reverse=True)
+    return {"calls": calls[:limit], "server_time": current}
+
+
+def _enrich_monitor_catalog(
+    conn: sqlite3.Connection,
+    relationship_id: str,
+    role: Literal["PRIMARY", "SECONDARY"],
+    current: int,
+) -> dict[str, Any]:
+    if role == "PRIMARY":
+        cat_row = conn.execute(
+            "SELECT item_count, updated_at, refresh_requested_at, monitor_items_json FROM remote_media_catalog WHERE relationship_id = ?",
+            (relationship_id,),
+        ).fetchone()
+        req_rows = conn.execute(
+            "SELECT media_id, status, error_reason, byte_size, updated_at FROM remote_media_requests WHERE relationship_id = ? AND expires_at > ?",
+            (relationship_id, current),
+        ).fetchall()
+    else:
+        cat_row = conn.execute(
+            "SELECT item_count, updated_at, refresh_requested_at, monitor_items_json FROM secondary_media_catalog WHERE relationship_id = ?",
+            (relationship_id,),
+        ).fetchone()
+        req_rows = conn.execute(
+            "SELECT media_id, status, error_reason, byte_size, updated_at FROM secondary_media_requests WHERE relationship_id = ? AND expires_at > ?",
+            (relationship_id, current),
+        ).fetchall()
+
+    mon_rows = conn.execute(
+        """
+        SELECT media_id, mime_type, file_name, media_type, byte_size, blob_path, updated_at
+        FROM monitor_media_blobs
+        WHERE relationship_id = ? AND device_role = ? AND expires_at > ?
+        """,
+        (relationship_id, role, current),
+    ).fetchall()
+
+    cached_by_id: dict[str, sqlite3.Row] = {}
+    for mr in mon_rows:
+        bp = mr["blob_path"]
+        if bp and Path(bp).exists():
+            cached_by_id[mr["media_id"]] = mr
+
+    req_by_id = {rr["media_id"]: rr for rr in req_rows}
+
+    raw_items: list[dict[str, Any]] = []
+    if cat_row and cat_row["monitor_items_json"]:
+        try:
+            parsed = json.loads(cat_row["monitor_items_json"])
+            if isinstance(parsed, list):
+                raw_items = [x for x in parsed if isinstance(x, dict)]
+        except Exception:
+            raw_items = []
+
+    seen_ids: set[str] = set()
+    enriched: list[dict[str, Any]] = []
+    for it in raw_items:
+        mid = str(it.get("media_id") or "")
+        if not mid:
+            continue
+        seen_ids.add(mid)
+        cached = cached_by_id.get(mid)
+        req_row = req_by_id.get(mid)
+        if cached is not None:
+            fetch_status = "READY"
+            err_reason = None
+            srv_bytes = cached["byte_size"]
+        elif req_row is not None and req_row["status"] in ("PENDING", "FAILED"):
+            fetch_status = req_row["status"]
+            err_reason = req_row["error_reason"]
+            srv_bytes = req_row["byte_size"] or 0
+        else:
+            fetch_status = "AVAILABLE_ON_DEVICE"
+            err_reason = None
+            srv_bytes = 0
+        enriched.append(
+            {
+                "media_id": mid,
+                "file_name": it.get("file_name") or f"media_{mid}",
+                "mime_type": it.get("mime_type") or "application/octet-stream",
+                "media_type": it.get("media_type") or "IMAGE",
+                "size_bytes": int(it.get("size_bytes") or 0),
+                "taken_at_epoch_ms": int(it.get("taken_at_epoch_ms") or 0),
+                "width": int(it.get("width") or 0),
+                "height": int(it.get("height") or 0),
+                "duration_ms": int(it.get("duration_ms") or 0),
+                "thumbnail_b64": it.get("thumbnail_b64") or "",
+                "downloadable": cached is not None,
+                "fetch_status": fetch_status,
+                "error_reason": err_reason,
+                "server_byte_size": srv_bytes,
+            }
+        )
+
+    # Also expose any cached monitor blobs whose catalog hasn't refreshed yet
+    for mid, mr in cached_by_id.items():
+        if mid not in seen_ids:
+            enriched.append(
+                {
+                    "media_id": mid,
+                    "file_name": mr["file_name"] or f"media_{mid}",
+                    "mime_type": mr["mime_type"] or "application/octet-stream",
+                    "media_type": mr["media_type"] or "IMAGE",
+                    "size_bytes": int(mr["byte_size"] or 0),
+                    "taken_at_epoch_ms": int(mr["updated_at"] or 0),
+                    "width": 0,
+                    "height": 0,
+                    "duration_ms": 0,
+                    "thumbnail_b64": "",
+                    "downloadable": True,
+                    "fetch_status": "READY",
+                    "error_reason": None,
+                    "server_byte_size": int(mr["byte_size"] or 0),
+                }
+            )
+
+    return {
+        "relationship_id": relationship_id,
+        "role": role,
+        "item_count": cat_row["item_count"] if cat_row else len(enriched),
+        "updated_at": cat_row["updated_at"] if cat_row else 0,
+        "refresh_pending": bool(cat_row and cat_row["refresh_requested_at"]),
+        "cached_count": len(cached_by_id),
+        "items": enriched,
+        "server_time": current,
+    }
+
+
+@app.get("/v1/monitor/media/catalog")
+async def monitor_media_catalog(
+    request: Request,
+    relationship_id: str = Query(...),
+    role: Literal["PRIMARY", "SECONDARY"] = Query(default="PRIMARY"),
+):
+    monitor_auth.validate_request(request)
+    current = now_ms()
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT relationship_id FROM device_relationships WHERE relationship_id = ?",
+            (relationship_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+        return _enrich_monitor_catalog(conn, relationship_id, role, current)
+
+
+@app.post("/v1/monitor/media/refresh")
+async def monitor_refresh_media(req: MonitorMediaRefreshBody, request: Request):
+    monitor_auth.validate_request(request)
+    current = now_ms()
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+            (req.relationship_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+        if rel["status"] != "ACTIVE":
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship is not active")
+
+        table = "remote_media_catalog" if req.role == "PRIMARY" else "secondary_media_catalog"
+        existing = conn.execute(
+            f"SELECT relationship_id FROM {table} WHERE relationship_id = ?",
+            (req.relationship_id,),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                f"UPDATE {table} SET refresh_requested_at = ? WHERE relationship_id = ?",
+                (current, req.relationship_id),
+            )
+        else:
+            conn.execute(
+                f"""
+                INSERT INTO {table} (
+                    relationship_id, key_epoch, item_count, ciphertext, nonce, authentication_tag,
+                    ciphertext_hash, updated_at, refresh_requested_at
+                ) VALUES (?, 1, 0, '', '', '', '', 0, ?)
+                """,
+                (req.relationship_id, current),
+            )
+
+    await ws_hub.push_media_frame_to_role(req.relationship_id, req.role, "MEDIA_CATALOG_REFRESH")
+    log = record_traffic_event(
+        direction=f"SERVER -> {req.role}",
+        method_or_type="POST /v1/monitor/media/refresh",
+        status="REFRESH_REQUESTED",
+        summary=f"Server requested {req.role.lower()} gallery refresh",
+        device_role=req.role,
+        relationship_id=req.relationship_id,
+        payload_type="MEDIA_CATALOG",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    return {"status": "REFRESH_REQUESTED", "relationship_id": req.relationship_id, "role": req.role, "server_time": current}
+
+
+@app.post("/v1/monitor/media/request")
+async def monitor_request_media(req: MonitorMediaRequestBody, request: Request):
+    monitor_auth.validate_request(request)
+    current = now_ms()
+    expires_at = current + MEDIA_TTL_MS
+
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+            (req.relationship_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+
+        cached = conn.execute(
+            """
+            SELECT mime_type, file_name, byte_size, blob_path, expires_at
+            FROM monitor_media_blobs
+            WHERE relationship_id = ? AND device_role = ? AND media_id = ?
+            """,
+            (req.relationship_id, req.role, req.media_id),
+        ).fetchone()
+        if cached and cached["expires_at"] > current and cached["blob_path"] and Path(cached["blob_path"]).exists():
+            return {
+                "relationship_id": req.relationship_id,
+                "role": req.role,
+                "media_id": req.media_id,
+                "status": "READY",
+                "mime_type": cached["mime_type"],
+                "file_name": cached["file_name"],
+                "byte_size": cached["byte_size"],
+            }
+
+        if rel["status"] != "ACTIVE":
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked and media not cached")
+
+        req_table = "remote_media_requests" if req.role == "PRIMARY" else "secondary_media_requests"
+        if req.role == "PRIMARY":
+            conn.execute(
+                """
+                INSERT INTO remote_media_requests (
+                    relationship_id, media_id, requested_at, updated_at, status,
+                    mime_type, file_name, nonce, authentication_tag, ciphertext_sha256,
+                    key_epoch, byte_size, error_reason, blob_path, expires_at
+                ) VALUES (?, ?, ?, ?, 'PENDING', NULL, NULL, NULL, NULL, NULL, 1, 0, NULL, NULL, ?)
+                ON CONFLICT(relationship_id, media_id) DO UPDATE SET
+                    requested_at=excluded.requested_at,
+                    updated_at=excluded.updated_at,
+                    status='PENDING',
+                    error_reason=NULL,
+                    expires_at=excluded.expires_at
+                """,
+                (req.relationship_id, req.media_id, current, current, expires_at),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO secondary_media_requests (
+                    relationship_id, media_id, requested_at, updated_at, status,
+                    mime_type, file_name, byte_size, error_reason, expires_at
+                ) VALUES (?, ?, ?, ?, 'PENDING', NULL, NULL, 0, NULL, ?)
+                ON CONFLICT(relationship_id, media_id) DO UPDATE SET
+                    requested_at=excluded.requested_at,
+                    updated_at=excluded.updated_at,
+                    status='PENDING',
+                    error_reason=NULL,
+                    expires_at=excluded.expires_at
+                """,
+                (req.relationship_id, req.media_id, current, current, expires_at),
+            )
+
+    await ws_hub.push_media_frame_to_role(req.relationship_id, req.role, "MEDIA_FETCH_REQUEST", event_id=req.media_id)
+    log = record_traffic_event(
+        direction=f"SERVER -> {req.role}",
+        method_or_type="POST /v1/monitor/media/request",
+        status="PENDING",
+        summary=f"Server requested media {req.media_id[:16]} from {req.role.lower()}",
+        device_role=req.role,
+        relationship_id=req.relationship_id,
+        event_id=req.media_id,
+        payload_type="MEDIA_FETCH",
+        ts=current,
+    )
+    await monitor_hub.broadcast({"type": "TRAFFIC", "log": log, "timestamp": current})
+    await monitor_hub.broadcast(
+        {
+            "type": "MEDIA_STATUS",
+            "relationship_id": req.relationship_id,
+            "device_role": req.role,
+            "media_id": req.media_id,
+            "status": "PENDING",
+            "timestamp": current,
+        }
+    )
+    return {
+        "relationship_id": req.relationship_id,
+        "role": req.role,
+        "media_id": req.media_id,
+        "status": "PENDING",
+    }
+
+
+@app.get("/v1/monitor/media/status/{media_id}")
+async def monitor_media_status(
+    media_id: str,
+    request: Request,
+    relationship_id: str = Query(...),
+    role: Literal["PRIMARY", "SECONDARY"] = Query(default="PRIMARY"),
+):
+    monitor_auth.validate_request(request)
+    current = now_ms()
+    with db_tx() as conn:
+        cached = conn.execute(
+            """
+            SELECT mime_type, file_name, byte_size, blob_path, expires_at
+            FROM monitor_media_blobs
+            WHERE relationship_id = ? AND device_role = ? AND media_id = ?
+            """,
+            (relationship_id, role, media_id),
+        ).fetchone()
+        if cached and cached["expires_at"] > current and cached["blob_path"] and Path(cached["blob_path"]).exists():
+            return {
+                "relationship_id": relationship_id,
+                "role": role,
+                "media_id": media_id,
+                "status": "READY",
+                "mime_type": cached["mime_type"],
+                "file_name": cached["file_name"],
+                "byte_size": cached["byte_size"],
+                "error_reason": None,
+            }
+        req_table = "remote_media_requests" if role == "PRIMARY" else "secondary_media_requests"
+        row = conn.execute(
+            f"SELECT status, mime_type, file_name, byte_size, error_reason FROM {req_table} WHERE relationship_id = ? AND media_id = ?",
+            (relationship_id, media_id),
+        ).fetchone()
+
+    if not row:
+        return {"relationship_id": relationship_id, "role": role, "media_id": media_id, "status": "AVAILABLE_ON_DEVICE", "byte_size": 0}
+    return {
+        "relationship_id": relationship_id,
+        "role": role,
+        "media_id": media_id,
+        "status": row["status"],
+        "mime_type": row["mime_type"],
+        "file_name": row["file_name"],
+        "byte_size": row["byte_size"],
+        "error_reason": row["error_reason"],
+    }
+
+
+@app.get("/v1/monitor/media/download/{media_id}")
+async def monitor_download_media(
+    media_id: str,
+    request: Request,
+    relationship_id: str = Query(...),
+    role: Literal["PRIMARY", "SECONDARY"] = Query(default="PRIMARY"),
+    disposition: Literal["inline", "attachment"] = Query(default="attachment"),
+):
+    monitor_auth.validate_request(request)
+    current = now_ms()
+    with db_tx() as conn:
+        row = conn.execute(
+            """
+            SELECT mime_type, file_name, blob_path, expires_at
+            FROM monitor_media_blobs
+            WHERE relationship_id = ? AND device_role = ? AND media_id = ?
+            """,
+            (relationship_id, role, media_id),
+        ).fetchone()
+
+    if not row or not row["blob_path"]:
+        raise RelayError(404, "INVALID_EVENT", "Media has not been uploaded to server cache yet")
+    if row["expires_at"] <= current:
+        raise RelayError(410, "EXPIRED_EVENT", "Cached media expired")
+    blob_file = Path(row["blob_path"])
+    if not blob_file.exists():
+        raise RelayError(404, "INVALID_EVENT", "Media file missing on server")
+
+    payload = blob_file.read_bytes()
+    safe_name = (row["file_name"] or f"media_{media_id}").replace('"', "_").encode("ascii", "replace").decode("ascii")
+    mime_type = (row["mime_type"] or "application/octet-stream").strip()
+    return Response(
+        content=payload,
+        media_type=mime_type,
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{safe_name}"',
+            "Cache-Control": "no-store",
+            "X-Media-Name": safe_name,
+        },
+    )
+
+
 @app.get("/v1/monitor/traffic")
-async def monitor_traffic(request: Request, limit: int = Query(default=120, ge=1, le=250)):
+async def monitor_traffic(request: Request, limit: int = Query(default=150, ge=1, le=300)):
     monitor_auth.validate_request(request)
     with db_tx() as conn:
         rows = conn.execute(
@@ -4368,57 +5493,169 @@ MONITOR_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Relay Traffic & Notification Monitor</title>
+<title>PhoneBridge — Live Relay Studio</title>
 <style>
   :root {
-    --bg: #f4f6f9;
-    --surface: #ffffff;
-    --surface-2: #f8fafc;
-    --border: #e2e8f0;
-    --text: #0f172a;
-    --muted: #64748b;
-    --accent: #2563eb;
-    --accent-soft: #dbeafe;
-    --green: #16a34a;
-    --green-soft: #dcfce7;
-    --amber: #d97706;
-    --amber-soft: #fef3c7;
-    --purple: #7c3aed;
-    --purple-soft: #ede9fe;
-    --red: #dc2626;
-    --red-soft: #fee2e2;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    --bg: #f5f5f7;
+    --bg-elevated: #ffffff;
+    --bg-subtle: #ededf0;
+    --bg-hover: #e5e5ea;
+    --bezel: #1c1c1e;
+    --bezel-ring: rgba(0, 0, 0, 0.14);
+    --screen-bg: #ffffff;
+    --screen-subtle: #f5f5f7;
+    --border: rgba(0, 0, 0, 0.08);
+    --border-strong: rgba(0, 0, 0, 0.16);
+    --text: #1d1d1f;
+    --text-secondary: #6e6e73;
+    --text-tertiary: #8e8e93;
+    --pill-bg: #1d1d1f;
+    --pill-fg: #ffffff;
+    --ok: #248a3d;
+    --ok-soft: rgba(36, 138, 61, 0.12);
+    --warn: #b25000;
+    --warn-soft: rgba(178, 80, 0, 0.12);
+    --err: #c9342b;
+    --err-soft: rgba(201, 52, 43, 0.12);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+    --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.06);
+    --shadow-phone: 0 24px 60px rgba(0, 0, 0, 0.12), 0 4px 14px rgba(0, 0, 0, 0.06);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
   }
+
   @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0b1120;
-      --surface: #111827;
-      --surface-2: #1e293b;
-      --border: #1f2937;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #3b82f6;
-      --accent-soft: rgba(59, 130, 246, 0.16);
-      --green: #22c55e;
-      --green-soft: rgba(34, 197, 94, 0.16);
-      --amber: #f59e0b;
-      --amber-soft: rgba(245, 158, 11, 0.16);
-      --purple: #a78bfa;
-      --purple-soft: rgba(167, 139, 250, 0.16);
-      --red: #f87171;
-      --red-soft: rgba(248, 113, 113, 0.16);
+    :root:not([data-theme="light"]) {
+      --bg: #000000;
+      --bg-elevated: #141416;
+      --bg-subtle: #1c1c1f;
+      --bg-hover: #26262a;
+      --bezel: #0d0d0f;
+      --bezel-ring: rgba(255, 255, 255, 0.16);
+      --screen-bg: #111113;
+      --screen-subtle: #1b1b1e;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.20);
+      --text: #f5f5f7;
+      --text-secondary: #a1a1a6;
+      --text-tertiary: #6e6e73;
+      --pill-bg: #f5f5f7;
+      --pill-fg: #000000;
+      --ok: #30d158;
+      --ok-soft: rgba(48, 209, 88, 0.15);
+      --warn: #ff9f0a;
+      --warn-soft: rgba(255, 159, 10, 0.15);
+      --err: #ff453a;
+      --err-soft: rgba(255, 69, 58, 0.15);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+      --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.45);
+      --shadow-phone: 0 28px 64px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.08);
     }
   }
+
+  :root[data-theme="dark"] {
+    --bg: #000000;
+    --bg-elevated: #141416;
+    --bg-subtle: #1c1c1f;
+    --bg-hover: #26262a;
+    --bezel: #0d0d0f;
+    --bezel-ring: rgba(255, 255, 255, 0.16);
+    --screen-bg: #111113;
+    --screen-subtle: #1b1b1e;
+    --border: rgba(255, 255, 255, 0.10);
+    --border-strong: rgba(255, 255, 255, 0.20);
+    --text: #f5f5f7;
+    --text-secondary: #a1a1a6;
+    --text-tertiary: #6e6e73;
+    --pill-bg: #f5f5f7;
+    --pill-fg: #000000;
+    --ok: #30d158;
+    --ok-soft: rgba(48, 209, 88, 0.15);
+    --warn: #ff9f0a;
+    --warn-soft: rgba(255, 159, 10, 0.15);
+    --err: #ff453a;
+    --err-soft: rgba(255, 69, 58, 0.15);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.45);
+    --shadow-phone: 0 28px 64px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  }
+
   * { box-sizing: border-box; }
-  body {
+  html, body {
     margin: 0;
+    padding: 0;
     background: var(--bg);
     color: var(--text);
     font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     line-height: 1.45;
   }
   .hidden { display: none !important; }
+  .mono {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Scrollbars */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+
+  /* Controls */
+  button, select, input {
+    font-family: inherit;
+    color: var(--text);
+  }
+  button {
+    cursor: pointer;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    font-weight: 500;
+    font-size: 13px;
+    padding: 7px 14px;
+    background: transparent;
+    transition: background 0.16s ease, opacity 0.16s ease, transform 0.12s ease, border-color 0.16s ease;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  button:active { transform: scale(0.98); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+  button.btn-solid {
+    background: var(--pill-bg);
+    color: var(--pill-fg);
+    font-weight: 600;
+  }
+  button.btn-solid:hover:not(:disabled) { opacity: 0.88; }
+  button.btn-ghost {
+    background: var(--bg-subtle);
+    color: var(--text);
+    border-color: var(--border);
+  }
+  button.btn-ghost:hover:not(:disabled) { background: var(--bg-hover); }
+  button.btn-sm {
+    padding: 5px 10px;
+    font-size: 11.5px;
+  }
+
+  input[type="password"], input[type="search"], input[type="text"], select {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 9px 12px;
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color 0.16s ease, background 0.16s ease;
+  }
+  input:focus, select:focus {
+    border-color: var(--text-secondary);
+    background: var(--bg-elevated);
+  }
+
+  /* Auth Lock View */
   .auth-wrap {
     min-height: 100vh;
     display: grid;
@@ -4427,330 +5664,831 @@ MONITOR_HTML = r"""<!DOCTYPE html>
   }
   .auth-card {
     width: 100%;
-    max-width: 420px;
-    background: var(--surface);
+    max-width: 400px;
+    background: var(--bg-elevated);
     border: 1px solid var(--border);
+    border-radius: 24px;
+    padding: 32px 28px;
+    box-shadow: var(--shadow-md);
+    text-align: center;
+  }
+  .auth-mark {
+    width: 52px;
+    height: 52px;
+    margin: 0 auto 18px;
     border-radius: 16px;
-    padding: 28px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.08);
+    background: var(--pill-bg);
+    color: var(--pill-fg);
+    display: grid;
+    place-items: center;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.04em;
   }
   .auth-card h1 {
     margin: 0 0 8px;
-    font-size: 20px;
-    font-weight: 700;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
   .auth-card p {
-    margin: 0 0 20px;
-    color: var(--muted);
-    font-size: 14px;
+    margin: 0 0 24px;
+    font-size: 13.5px;
+    color: var(--text-secondary);
   }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+  .auth-field {
+    text-align: left;
     margin-bottom: 16px;
   }
-  .field label {
-    font-size: 13px;
+  .auth-field label {
+    display: block;
+    font-size: 12px;
     font-weight: 600;
+    color: var(--text-secondary);
+    margin-bottom: 6px;
   }
-  input[type="password"], input[type="search"], input[type="text"] {
+  .auth-field input {
     width: 100%;
-    padding: 11px 13px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-    font-size: 14px;
-    outline: none;
+    padding: 12px 14px;
   }
-  input:focus { border-color: var(--accent); }
-  button {
-    cursor: pointer;
-    border: 1px solid transparent;
-    border-radius: 10px;
-    font-family: inherit;
-    font-weight: 600;
-    font-size: 13px;
-    padding: 9px 14px;
-    transition: opacity 0.15s ease, background 0.15s ease;
-  }
-  button.primary {
-    background: var(--accent);
-    color: #fff;
+  .auth-submit {
     width: 100%;
-    padding: 11px 16px;
+    padding: 12px 18px;
     font-size: 14px;
+    border-radius: 12px;
   }
-  button.ghost {
-    background: var(--surface-2);
-    color: var(--text);
-    border-color: var(--border);
-  }
-  button:hover { opacity: 0.92; }
   .error-banner {
-    margin-top: 12px;
+    margin-top: 14px;
     padding: 10px 12px;
-    border-radius: 10px;
-    background: var(--red-soft);
-    color: var(--red);
-    font-size: 13px;
+    border-radius: 12px;
+    background: var(--err-soft);
+    color: var(--err);
+    font-size: 12.5px;
+    text-align: left;
   }
+
+  /* Topbar */
   .topbar {
     position: sticky;
     top: 0;
-    z-index: 10;
-    background: var(--surface);
+    z-index: 30;
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    background: color-mix(in srgb, var(--bg-elevated) 84%, transparent);
     border-bottom: 1px solid var(--border);
-    padding: 12px 20px;
+  }
+  .topbar-inner {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 12px 24px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
   }
-  .brand {
+  .brand-group {
     display: flex;
     align-items: center;
-    gap: 10px;
-    font-weight: 700;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand-title {
     font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
   .live-pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    padding: 4px 10px;
+    gap: 7px;
+    padding: 4px 11px;
     border-radius: 999px;
-    background: var(--surface-2);
+    background: var(--bg-subtle);
     border: 1px solid var(--border);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
   }
   .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-tertiary);
+    flex-shrink: 0;
+  }
+  .dot.online { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+  .dot.err { background: var(--err); box-shadow: 0 0 0 3px var(--err-soft); }
+
+  .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .rel-select {
+    min-width: 220px;
+    max-width: 320px;
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .seg-group {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+  .seg-btn {
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    border: none;
+  }
+  .seg-btn.active {
+    background: var(--bg-elevated);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+    font-weight: 600;
+  }
+
+  /* Main Container */
+  .container {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 20px 24px 56px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+
+  /* KPI Strip */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 900px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 15px 18px;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    box-shadow: var(--shadow-sm);
+  }
+  .kpi-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--text-tertiary);
+    margin-top: 2px;
+  }
+  .kpi-val {
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Emulated Devices Stage */
+  .stage-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .stage-title {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+  .stage-sub {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+  .devices-stage {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px;
+    align-items: start;
+  }
+  @media (max-width: 1020px) {
+    .devices-stage { grid-template-columns: 1fr; }
+  }
+
+  /* Emulated Device Hardware Frame (Apple Monochrome) */
+  .phone-shell {
+    background: var(--bezel);
+    border-radius: 44px;
+    padding: 11px;
+    box-shadow: var(--shadow-phone);
+    border: 1px solid var(--bezel-ring);
+    position: relative;
+  }
+  .phone-screen {
+    background: var(--screen-bg);
+    border-radius: 34px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    height: 610px;
+    border: 1px solid var(--border);
+  }
+  .phone-statusbar {
+    padding: 11px 22px 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    position: relative;
+    flex-shrink: 0;
+  }
+  .dynamic-island {
+    width: 96px;
+    height: 24px;
+    background: #000000;
+    border-radius: 999px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding-right: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+  }
+  .island-lens {
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: var(--muted);
+    background: #1c1c22;
+    box-shadow: inset 0 0 2px rgba(255, 255, 255, 0.2);
   }
-  .dot.online { background: var(--green); }
-  .dot.warn { background: var(--amber); }
-  .actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .container {
-    max-width: 1360px;
-    margin: 0 auto;
-    padding: 18px 20px 36px;
+  .phone-head {
+    padding: 8px 18px 12px;
+    border-bottom: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 10px;
+    flex-shrink: 0;
+    background: var(--screen-bg);
   }
-  .stats-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-    gap: 12px;
+  .phone-identity {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
   }
-  .stat-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 14px 16px;
-  }
-  .stat-label {
-    font-size: 12px;
-    color: var(--muted);
+  .phone-name {
+    font-size: 17px;
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: -0.02em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .stat-val {
-    font-size: 24px;
-    font-weight: 700;
-    margin-top: 4px;
-    font-family: var(--mono);
-  }
-  .devices-strip {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-  }
-  .rel-chip {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 10px 14px;
+  .phone-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
     display: flex;
     align-items: center;
-    gap: 10px;
-    font-size: 13px;
+    gap: 6px;
+    margin-top: 1px;
   }
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 11px;
+  .role-pill {
+    font-size: 10px;
     font-weight: 700;
+    letter-spacing: 0.06em;
     padding: 3px 8px;
     border-radius: 999px;
-    letter-spacing: 0.02em;
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    background: var(--screen-subtle);
+    flex-shrink: 0;
   }
-  .badge.primary { background: var(--accent-soft); color: var(--accent); }
-  .badge.secondary { background: var(--purple-soft); color: var(--purple); }
-  .badge.delivered { background: var(--green-soft); color: var(--green); }
-  .badge.pending { background: var(--amber-soft); color: var(--amber); }
-  .badge.muted { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
-  .toolbar {
+  .phone-tabs-row {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 8px;
   }
-  .tabs {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .tab {
-    background: var(--surface);
-    color: var(--muted);
-    border: 1px solid var(--border);
-    padding: 7px 12px;
-    border-radius: 999px;
-    font-size: 12px;
-  }
-  .tab.active {
-    background: var(--accent);
-    color: #fff;
-    border-color: var(--accent);
-  }
-  .search-box {
-    min-width: 240px;
+  .phone-seg {
     flex: 1;
-    max-width: 360px;
-  }
-  .workspace {
     display: grid;
-    grid-template-columns: 1.45fr 1fr;
-    gap: 16px;
-    align-items: start;
+    grid-template-columns: repeat(3, 1fr);
+    padding: 3px;
+    border-radius: 11px;
+    background: var(--screen-subtle);
+    border: 1px solid var(--border);
+    gap: 2px;
   }
-  @media (max-width: 980px) {
-    .workspace { grid-template-columns: 1fr; }
+  .phone-seg button {
+    border-radius: 8px;
+    padding: 6px 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    border: none;
   }
-  .panel {
-    background: var(--surface);
+  .phone-seg button.active {
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+  .phone-viewport {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 14px 18px;
+    background: var(--screen-subtle);
+  }
+  .phone-homebar {
+    height: 18px;
+    display: grid;
+    place-items: center;
+    background: var(--screen-subtle);
+    flex-shrink: 0;
+  }
+  .phone-homebar::after {
+    content: "";
+    width: 112px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--border-strong);
+  }
+
+  /* In-Phone Notification Cards */
+  .p-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .p-notif {
+    background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: 16px;
-    overflow: hidden;
-  }
-  .panel-header {
-    padding: 14px 16px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-weight: 700;
-    font-size: 14px;
-  }
-  .panel-sub {
-    font-size: 12px;
-    color: var(--muted);
-    font-weight: 500;
-  }
-  .feed-list {
-    display: flex;
-    flex-direction: column;
-    max-height: 74vh;
-    overflow-y: auto;
-  }
-  .notif-card {
-    padding: 14px 16px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .notif-card:last-child { border-bottom: none; }
-  .notif-top {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .notif-meta-left, .notif-meta-right {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-  .notif-title {
-    font-size: 15px;
-    font-weight: 700;
-    word-break: break-word;
-  }
-  .notif-body {
-    font-size: 14px;
-    color: var(--text);
-    white-space: pre-wrap;
-    word-break: break-word;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 10px 12px;
-  }
-  .notif-foot {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .mono { font-family: var(--mono); font-size: 11.5px; }
-  .traffic-list {
-    max-height: 74vh;
-    overflow-y: auto;
-  }
-  .traffic-row {
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
+    padding: 11px 13px;
     display: flex;
     flex-direction: column;
     gap: 4px;
-    font-size: 12.5px;
+    box-shadow: var(--shadow-sm);
   }
-  .traffic-row:last-child { border-bottom: none; }
-  .traffic-top {
+  .p-notif-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    font-size: 11px;
+    color: var(--text-secondary);
   }
-  .empty {
-    padding: 40px 20px;
+  .p-notif-app {
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    font-size: 10.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .p-notif-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-word;
+  }
+  .p-notif-body {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.38;
+  }
+  .p-notif-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-top: 3px;
+    font-size: 10.5px;
+    color: var(--text-tertiary);
+  }
+
+  /* In-Phone Calls List */
+  .p-call {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .p-call-main {
+    min-width: 0;
+  }
+  .p-call-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .p-call-name.missed { color: var(--err); }
+  .p-call-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    margin-top: 1px;
+  }
+  .p-call-right {
+    text-align: right;
+    flex-shrink: 0;
+  }
+
+  /* In-Phone Gallery Grid */
+  .gallery-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .gallery-bar-info {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+  .media-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .media-tile {
+    position: relative;
+    aspect-ratio: 1 / 1;
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .media-tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 0.2s ease;
+  }
+  .media-tile:hover img { transform: scale(1.04); }
+  .media-fallback {
+    font-size: 11px;
+    color: var(--text-tertiary);
+    padding: 6px;
     text-align: center;
-    color: var(--muted);
+    word-break: break-all;
+  }
+  .media-badge-top {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-weight: 600;
+    background: rgba(0, 0, 0, 0.72);
+    color: #ffffff;
+    backdrop-filter: blur(6px);
+  }
+  .media-badge-top.ready { background: rgba(29, 29, 31, 0.85); border: 1px solid rgba(255, 255, 255, 0.28); }
+  .media-badge-top.pending { background: rgba(178, 80, 0, 0.88); }
+  .media-badge-top.failed { background: rgba(201, 52, 43, 0.88); }
+  .media-badge-kind {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-weight: 600;
+    background: rgba(0, 0, 0, 0.68);
+    color: #ffffff;
+  }
+  .media-tile-foot {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 18px 7px 6px;
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.78), transparent);
+    color: #ffffff;
+    font-size: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+  .media-tile-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+  .badge.solid {
+    background: var(--pill-bg);
+    color: var(--pill-fg);
+    border-color: transparent;
+  }
+  .badge.ok {
+    background: var(--ok-soft);
+    color: var(--ok);
+    border-color: transparent;
+  }
+  .badge.warn {
+    background: var(--warn-soft);
+    color: var(--warn);
+    border-color: transparent;
+  }
+  .badge.err {
+    background: var(--err-soft);
+    color: var(--err);
+    border-color: transparent;
+  }
+
+  /* Unified Console Panel */
+  .console-panel {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 22px;
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+  }
+  .console-top {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .console-filters {
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-subtle);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .filter-pill {
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+  .filter-pill.active {
+    background: var(--pill-bg);
+    color: var(--pill-fg);
+    border-color: transparent;
+    font-weight: 600;
+  }
+  .console-search {
+    min-width: 240px;
+    flex: 1;
+    max-width: 340px;
+    padding: 7px 12px;
+    font-size: 12.5px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+  }
+  .console-body {
+    max-height: 560px;
+    overflow-y: auto;
+  }
+
+  /* Tables & Rows */
+  .activity-row {
+    padding: 13px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .activity-row:last-child { border-bottom: none; }
+  .activity-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .activity-title {
     font-size: 14px;
+    font-weight: 600;
+  }
+  .activity-body {
+    font-size: 13px;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  table.mono-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  table.mono-table th {
+    text-align: left;
+    padding: 10px 16px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elevated);
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  table.mono-table td {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  table.mono-table tr:last-child td { border-bottom: none; }
+  table.mono-table tr:hover td { background: var(--bg-subtle); }
+
+  .vault-thumb {
+    width: 42px;
+    height: 42px;
+    border-radius: 8px;
+    object-fit: cover;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    display: inline-block;
+    vertical-align: middle;
+  }
+
+  .wire-row {
+    padding: 9px 18px;
+    border-bottom: 1px solid var(--border);
+    display: grid;
+    grid-template-columns: 92px 175px 150px 1fr auto;
+    gap: 10px;
+    align-items: center;
+    font-size: 12px;
+  }
+  @media (max-width: 900px) {
+    .wire-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+    }
+  }
+  .wire-row:last-child { border-bottom: none; }
+
+  .empty-state {
+    padding: 44px 20px;
+    text-align: center;
+    color: var(--text-tertiary);
+    font-size: 13px;
+  }
+
+  /* Modal Lightbox */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(0, 0, 0, 0.72);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+  }
+  .modal-card {
+    width: 100%;
+    max-width: 780px;
+    max-height: 90vh;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: 24px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 30px 90px rgba(0, 0, 0, 0.45);
+  }
+  .modal-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .modal-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .modal-stage {
+    flex: 1;
+    min-height: 260px;
+    max-height: 62vh;
+    background: #000000;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    position: relative;
+  }
+  .modal-stage img, .modal-stage video {
+    max-width: 100%;
+    max-height: 62vh;
+    object-fit: contain;
+    display: block;
+  }
+  .modal-placeholder {
+    color: #d1d1d6;
+    text-align: center;
+    padding: 28px;
+    max-width: 380px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    font-size: 13px;
+  }
+  .modal-foot {
+    padding: 14px 18px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .modal-meta {
+    font-size: 12px;
+    color: var(--text-secondary);
   }
 </style>
 </head>
 <body>
   <section id="authView" class="auth-wrap">
     <div class="auth-card">
-      <h1 id="authHeading">Relay Traffic Monitor</h1>
-      <p id="authSubtitle">Checking monitor passcode configuration...</p>
+      <div class="auth-mark">PB</div>
+      <h1 id="authHeading">PhoneBridge Studio</h1>
+      <p id="authSubtitle">Checking server lock configuration...</p>
       <form id="authForm">
-        <div class="field">
+        <div class="auth-field">
           <label for="passcodeInput" id="passcodeLabel">Monitor Passcode</label>
-          <input id="passcodeInput" type="password" minlength="4" maxlength="128" autocomplete="current-password" required placeholder="Enter passcode (min 4 chars)" />
+          <input id="passcodeInput" type="password" minlength="4" maxlength="128" autocomplete="current-password" required placeholder="Enter passcode" />
         </div>
-        <button type="submit" class="primary" id="authSubmitBtn">Unlock Monitor</button>
+        <button type="submit" class="btn-solid auth-submit" id="authSubmitBtn">Unlock Studio</button>
       </form>
       <div id="authError" class="error-banner hidden"></div>
     </div>
@@ -4758,95 +6496,205 @@ MONITOR_HTML = r"""<!DOCTYPE html>
 
   <section id="appView" class="hidden">
     <header class="topbar">
-      <div class="brand">
-        <span>Relay Traffic &amp; Notification Monitor</span>
-        <span class="live-pill">
-          <span id="wsDot" class="dot"></span>
-          <span id="wsLabel">Connecting</span>
-        </span>
-      </div>
-      <div class="actions">
-        <button id="refreshBtn" class="ghost" type="button">Refresh</button>
-        <button id="logoutBtn" class="ghost" type="button">Lock</button>
+      <div class="topbar-inner">
+        <div class="brand-group">
+          <span class="brand-title">PhoneBridge</span>
+          <span class="live-pill">
+            <span id="wsDot" class="dot"></span>
+            <span id="wsLabel">Connecting</span>
+          </span>
+          <select id="relSelect" class="rel-select" aria-label="Active connection"></select>
+        </div>
+
+        <div class="top-actions">
+          <div class="seg-group" id="themeSwitch" role="group" aria-label="Theme">
+            <button type="button" class="seg-btn active" data-theme-choice="auto">Auto</button>
+            <button type="button" class="seg-btn" data-theme-choice="light">Light</button>
+            <button type="button" class="seg-btn" data-theme-choice="dark">Dark</button>
+          </div>
+          <button id="refreshBtn" class="btn-ghost" type="button">Refresh</button>
+          <button id="logoutBtn" class="btn-ghost" type="button">Lock</button>
+        </div>
       </div>
     </header>
 
     <main class="container">
-      <div class="stats-grid">
-        <div class="stat-card">
-          <div class="stat-label">Active Pairs</div>
-          <div class="stat-val" id="statRels">0</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Primary &rarr; Secondary</div>
-          <div class="stat-val" id="statPrimaryTotal">0</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Delivered (ACKed)</div>
-          <div class="stat-val" id="statDelivered">0</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Secondary &rarr; Python</div>
-          <div class="stat-val" id="statSecondaryArchived">0</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Device Sockets</div>
-          <div class="stat-val" id="statSockets">0</div>
-        </div>
-      </div>
-
-      <div id="devicesStrip" class="devices-strip"></div>
-
-      <div class="toolbar">
-        <div class="tabs" id="filterTabs">
-          <button type="button" class="tab active" data-filter="ALL">All Streams</button>
-          <button type="button" class="tab" data-filter="PRIMARY">Primary &rarr; Secondary</button>
-          <button type="button" class="tab" data-filter="SECONDARY">Secondary &rarr; Python</button>
-          <button type="button" class="tab" data-type="CALENDAR_EVENT">Calendar</button>
-        </div>
-        <div class="search-box">
-          <input id="searchInput" type="search" placeholder="Search title, body, app package, device..." />
-        </div>
-      </div>
-
-      <div class="workspace">
-        <section class="panel">
-          <div class="panel-header">
-            <span>Notifications Feed</span>
-            <span class="panel-sub" id="feedCountLabel">0 messages</span>
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div>
+            <div class="kpi-label">Connections</div>
+            <div class="kpi-sub" id="kpiSocketsSub">0 live sockets</div>
           </div>
-          <div id="feedList" class="feed-list">
-            <div class="empty">No notifications captured yet.</div>
+          <div class="kpi-val" id="kpiRels">0</div>
+        </div>
+        <div class="kpi-card">
+          <div>
+            <div class="kpi-label">Notifications</div>
+            <div class="kpi-sub" id="kpiDeliveredSub">0 delivered · 0 replies</div>
           </div>
-        </section>
+          <div class="kpi-val" id="kpiNotifs">0</div>
+        </div>
+        <div class="kpi-card">
+          <div>
+            <div class="kpi-label">Call Logs</div>
+            <div class="kpi-sub">Primary &amp; Secondary</div>
+          </div>
+          <div class="kpi-val" id="kpiCalls">0</div>
+        </div>
+        <div class="kpi-card">
+          <div>
+            <div class="kpi-label">Cached Media</div>
+            <div class="kpi-sub">Ready for instant download</div>
+          </div>
+          <div class="kpi-val" id="kpiMedia">0</div>
+        </div>
+      </section>
 
-        <section class="panel">
-          <div class="panel-header">
-            <span>Live Wire Traffic</span>
-            <span class="panel-sub" id="trafficCountLabel">0 frames</span>
+      <section>
+        <div class="stage-header" style="margin-bottom: 14px;">
+          <div>
+            <div class="stage-title">Emulated Paired Devices</div>
+            <div class="stage-sub" id="stageRelLabel">Select or pair a connection to inspect both devices in real time.</div>
           </div>
-          <div id="trafficList" class="traffic-list">
-            <div class="empty">Waiting for device traffic...</div>
+        </div>
+
+        <div class="devices-stage">
+          <!-- Emulated Primary Device -->
+          <div class="phone-shell">
+            <div class="phone-screen">
+              <div class="phone-statusbar">
+                <span class="mono phone-clock">--:--</span>
+                <div class="dynamic-island"><span class="island-lens"></span></div>
+                <span class="mono" id="primaryWsState">OFFLINE</span>
+              </div>
+              <div class="phone-head">
+                <div class="phone-identity">
+                  <div style="min-width:0;">
+                    <div class="phone-name" id="primaryDeviceName">Primary Phone</div>
+                    <div class="phone-sub">
+                      <span class="dot" id="primaryOnlineDot"></span>
+                      <span id="primarySubText">Waiting for paired primary device</span>
+                    </div>
+                  </div>
+                  <span class="role-pill">PRIMARY</span>
+                </div>
+                <div class="phone-tabs-row">
+                  <div class="phone-seg" id="primaryPhoneTabs">
+                    <button type="button" class="active" data-ptab="notifications">Notifications</button>
+                    <button type="button" data-ptab="calls">Calls</button>
+                    <button type="button" data-ptab="gallery">Gallery</button>
+                  </div>
+                </div>
+              </div>
+              <div class="phone-viewport" id="primaryViewport"></div>
+              <div class="phone-homebar"></div>
+            </div>
           </div>
-        </section>
-      </div>
+
+          <!-- Emulated Secondary Device -->
+          <div class="phone-shell">
+            <div class="phone-screen">
+              <div class="phone-statusbar">
+                <span class="mono phone-clock">--:--</span>
+                <div class="dynamic-island"><span class="island-lens"></span></div>
+                <span class="mono" id="secondaryWsState">OFFLINE</span>
+              </div>
+              <div class="phone-head">
+                <div class="phone-identity">
+                  <div style="min-width:0;">
+                    <div class="phone-name" id="secondaryDeviceName">Secondary Phone</div>
+                    <div class="phone-sub">
+                      <span class="dot" id="secondaryOnlineDot"></span>
+                      <span id="secondarySubText">Waiting for paired secondary device</span>
+                    </div>
+                  </div>
+                  <span class="role-pill">SECONDARY</span>
+                </div>
+                <div class="phone-tabs-row">
+                  <div class="phone-seg" id="secondaryPhoneTabs">
+                    <button type="button" class="active" data-stab="notifications">Notifications</button>
+                    <button type="button" data-stab="calls">Calls</button>
+                    <button type="button" data-stab="gallery">Gallery</button>
+                  </div>
+                </div>
+              </div>
+              <div class="phone-viewport" id="secondaryViewport"></div>
+              <div class="phone-homebar"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Unified Server Console -->
+      <section class="console-panel">
+        <div class="console-top">
+          <div class="seg-group" id="consoleTabs">
+            <button type="button" class="seg-btn active" data-ctab="activity">Live Activity</button>
+            <button type="button" class="seg-btn" data-ctab="calls">Call Logs</button>
+            <button type="button" class="seg-btn" data-ctab="vault">Media Vault</button>
+            <button type="button" class="seg-btn" data-ctab="wire">Wire Logs</button>
+          </div>
+          <span class="stage-sub mono" id="consoleCountLabel">0 items</span>
+        </div>
+
+        <div class="console-filters">
+          <div class="pill-row" id="consoleSubFilters"></div>
+          <input id="consoleSearch" class="console-search" type="search" placeholder="Filter events, contacts, numbers, media, logs..." />
+        </div>
+
+        <div class="console-body" id="consoleBody"></div>
+      </section>
     </main>
   </section>
+
+  <!-- Media Preview & Download Modal -->
+  <div id="mediaModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div style="min-width:0; display:flex; align-items:center; gap:8px;">
+          <span class="badge solid" id="modalRoleBadge">PRIMARY</span>
+          <span class="modal-title" id="modalTitle">Media Preview</span>
+        </div>
+        <button type="button" class="btn-ghost btn-sm" id="modalCloseBtn">Close</button>
+      </div>
+      <div class="modal-stage" id="modalStage"></div>
+      <div class="modal-foot">
+        <div class="modal-meta mono" id="modalMeta">-</div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <button type="button" class="btn-ghost btn-sm hidden" id="modalRetryBtn">Request From Phone</button>
+          <button type="button" class="btn-solid btn-sm" id="modalDownloadBtn">Download Original</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
 <script>
 (() => {
   const state = {
     token: null,
     configured: false,
-    roleFilter: 'ALL',
-    typeFilter: 'ALL',
-    search: '',
-    items: [],
-    logs: [],
     overview: null,
+    selectedRelId: '',
+    feedItems: [],
+    callLogs: [],
+    mediaCatalog: { PRIMARY: { items: [], cached_count: 0, item_count: 0 }, SECONDARY: { items: [], cached_count: 0, item_count: 0 } },
+    trafficLogs: [],
+    phoneTab: { PRIMARY: 'notifications', SECONDARY: 'notifications' },
+    consoleTab: 'activity',
+    activityRole: 'ALL',
+    activityType: 'ALL',
+    callRole: 'ALL',
+    callType: 'ALL',
+    vaultRole: 'ALL',
+    vaultOnlyReady: false,
+    search: '',
     ws: null,
     reconnectTimer: null,
     pingTimer: null,
+    modalItem: null,
+    modalRole: null,
+    modalBlobUrl: null,
+    mediaPollTimers: {},
   };
 
   const authView = document.getElementById('authView');
@@ -4861,21 +6709,47 @@ MONITOR_HTML = r"""<!DOCTYPE html>
 
   const wsDot = document.getElementById('wsDot');
   const wsLabel = document.getElementById('wsLabel');
+  const relSelect = document.getElementById('relSelect');
+  const themeSwitch = document.getElementById('themeSwitch');
   const refreshBtn = document.getElementById('refreshBtn');
   const logoutBtn = document.getElementById('logoutBtn');
-  const searchInput = document.getElementById('searchInput');
-  const filterTabs = document.getElementById('filterTabs');
 
-  const statRels = document.getElementById('statRels');
-  const statPrimaryTotal = document.getElementById('statPrimaryTotal');
-  const statDelivered = document.getElementById('statDelivered');
-  const statSecondaryArchived = document.getElementById('statSecondaryArchived');
-  const statSockets = document.getElementById('statSockets');
-  const devicesStrip = document.getElementById('devicesStrip');
-  const feedList = document.getElementById('feedList');
-  const feedCountLabel = document.getElementById('feedCountLabel');
-  const trafficList = document.getElementById('trafficList');
-  const trafficCountLabel = document.getElementById('trafficCountLabel');
+  const kpiRels = document.getElementById('kpiRels');
+  const kpiSocketsSub = document.getElementById('kpiSocketsSub');
+  const kpiNotifs = document.getElementById('kpiNotifs');
+  const kpiDeliveredSub = document.getElementById('kpiDeliveredSub');
+  const kpiCalls = document.getElementById('kpiCalls');
+  const kpiMedia = document.getElementById('kpiMedia');
+  const stageRelLabel = document.getElementById('stageRelLabel');
+
+  const primaryDeviceName = document.getElementById('primaryDeviceName');
+  const primaryOnlineDot = document.getElementById('primaryOnlineDot');
+  const primarySubText = document.getElementById('primarySubText');
+  const primaryWsState = document.getElementById('primaryWsState');
+  const primaryPhoneTabs = document.getElementById('primaryPhoneTabs');
+  const primaryViewport = document.getElementById('primaryViewport');
+
+  const secondaryDeviceName = document.getElementById('secondaryDeviceName');
+  const secondaryOnlineDot = document.getElementById('secondaryOnlineDot');
+  const secondarySubText = document.getElementById('secondarySubText');
+  const secondaryWsState = document.getElementById('secondaryWsState');
+  const secondaryPhoneTabs = document.getElementById('secondaryPhoneTabs');
+  const secondaryViewport = document.getElementById('secondaryViewport');
+
+  const consoleTabs = document.getElementById('consoleTabs');
+  const consoleSubFilters = document.getElementById('consoleSubFilters');
+  const consoleSearch = document.getElementById('consoleSearch');
+  const consoleCountLabel = document.getElementById('consoleCountLabel');
+  const consoleBody = document.getElementById('consoleBody');
+
+  const mediaModal = document.getElementById('mediaModal');
+  const modalRoleBadge = document.getElementById('modalRoleBadge');
+  const modalTitle = document.getElementById('modalTitle');
+  const modalStage = document.getElementById('modalStage');
+  const modalMeta = document.getElementById('modalMeta');
+  const modalCloseBtn = document.getElementById('modalCloseBtn');
+  const modalRetryBtn = document.getElementById('modalRetryBtn');
+  const modalDownloadBtn = document.getElementById('modalDownloadBtn');
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -4884,15 +6758,70 @@ MONITOR_HTML = r"""<!DOCTYPE html>
     return node;
   }
 
-  function fmtTime(ms) {
-    if (!ms) return '-';
-    return new Date(ms).toLocaleString();
+  function fmtClock(ms) {
+    if (!ms) return '--:--';
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
 
-  function fmtClock(ms) {
+  function fmtTimeSec(ms) {
     if (!ms) return '-';
-    return new Date(ms).toLocaleTimeString();
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
+
+  function fmtDateTime(ms) {
+    if (!ms) return '-';
+    return new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function fmtDuration(sec) {
+    const s = Math.max(0, Number(sec || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return m > 0 ? (m + 'm ' + r + 's') : (r + 's');
+  }
+
+  function fmtBytes(bytes) {
+    const b = Number(bytes || 0);
+    if (b <= 0) return '0 B';
+    if (b < 1024) return b + ' B';
+    if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+    return (b / 1048576).toFixed(2) + ' MB';
+  }
+
+  function thumbSrc(raw) {
+    if (!raw) return '';
+    return raw.startsWith('data:') ? raw : ('data:image/jpeg;base64,' + raw);
+  }
+
+  function updateClocks() {
+    const nowText = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    for (const c of document.querySelectorAll('.phone-clock')) c.textContent = nowText;
+  }
+  updateClocks();
+  setInterval(updateClocks, 15000);
+
+  // Theme management
+  function applyTheme(choice) {
+    const val = (choice === 'light' || choice === 'dark') ? choice : 'auto';
+    if (val === 'auto') {
+      document.documentElement.removeAttribute('data-theme');
+    } else {
+      document.documentElement.setAttribute('data-theme', val);
+    }
+    try { localStorage.setItem('pb_monitor_theme', val); } catch (_) {}
+    for (const btn of themeSwitch.querySelectorAll('button')) {
+      btn.classList.toggle('active', btn.dataset.themeChoice === val);
+    }
+  }
+  try {
+    applyTheme(localStorage.getItem('pb_monitor_theme') || 'auto');
+  } catch (_) { applyTheme('auto'); }
+
+  themeSwitch.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-theme-choice]');
+    if (!btn) return;
+    applyTheme(btn.dataset.themeChoice);
+  });
 
   function showAuthError(msg) {
     if (!msg) {
@@ -4906,9 +6835,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
 
   async function apiFetch(url, options = {}) {
     const headers = Object.assign({}, options.headers || {});
-    if (state.token) {
-      headers['Authorization'] = 'Bearer ' + state.token;
-    }
+    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
     const resp = await fetch(url, Object.assign({}, options, { headers }));
     if (resp.status === 401 && state.token) {
       lockSession('Session expired. Enter passcode to unlock.');
@@ -4924,18 +6851,18 @@ MONITOR_HTML = r"""<!DOCTYPE html>
       const data = await resp.json();
       state.configured = Boolean(data.configured);
       if (state.configured) {
-        authHeading.textContent = 'Unlock Relay Monitor';
-        authSubtitle.textContent = 'Enter your server monitor passcode to read live device notifications and relay traffic.';
+        authHeading.textContent = 'Unlock PhoneBridge';
+        authSubtitle.textContent = 'Enter your monitor passcode to inspect both paired phones, media, calls, and live logs.';
         passcodeLabel.textContent = 'Monitor Passcode';
-        authSubmitBtn.textContent = 'Unlock Monitor';
+        authSubmitBtn.textContent = 'Unlock Studio';
       } else {
         authHeading.textContent = 'Set Up Monitor Passcode';
-        authSubtitle.textContent = 'First-time setup: create a passcode to protect remote access to your synced notifications.';
+        authSubtitle.textContent = 'Create a passcode to protect remote access to your connected devices and media.';
         passcodeLabel.textContent = 'Create Passcode';
-        authSubmitBtn.textContent = 'Save Passcode & Open Monitor';
+        authSubmitBtn.textContent = 'Save Passcode & Open';
       }
-    } catch (err) {
-      showAuthError('Failed to reach relay server.');
+    } catch (_) {
+      showAuthError('Unable to reach relay server.');
     }
   }
 
@@ -4956,9 +6883,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
       });
       const body = await resp.json();
       if (!resp.ok) {
-        if (resp.status === 409) {
-          await initAuthStatus();
-        }
+        if (resp.status === 409) await initAuthStatus();
         showAuthError(body.message || 'Authentication failed.');
         return;
       }
@@ -4969,269 +6894,806 @@ MONITOR_HTML = r"""<!DOCTYPE html>
       appView.classList.remove('hidden');
       await refreshAll();
       connectWs();
-    } catch (err) {
+    } catch (_) {
       showAuthError('Network error communicating with relay.');
     }
   });
 
+  function clearMediaTimers() {
+    for (const k of Object.keys(state.mediaPollTimers)) {
+      clearInterval(state.mediaPollTimers[k]);
+      delete state.mediaPollTimers[k];
+    }
+  }
+
   function lockSession(msg) {
     state.token = null;
-    if (state.ws) {
-      try { state.ws.close(); } catch (_) {}
-      state.ws = null;
-    }
-    if (state.reconnectTimer) {
-      clearTimeout(state.reconnectTimer);
-      state.reconnectTimer = null;
-    }
-    if (state.pingTimer) {
-      clearInterval(state.pingTimer);
-      state.pingTimer = null;
-    }
+    clearMediaTimers();
+    closeModal();
+    if (state.ws) { try { state.ws.close(); } catch (_) {} state.ws = null; }
+    if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
+    if (state.pingTimer) { clearInterval(state.pingTimer); state.pingTimer = null; }
     appView.classList.add('hidden');
     authView.classList.remove('hidden');
-    initAuthStatus().then(() => {
-      if (msg) showAuthError(msg);
-    });
+    initAuthStatus().then(() => { if (msg) showAuthError(msg); });
   }
 
   logoutBtn.addEventListener('click', async () => {
-    try {
-      await apiFetch('/v1/monitor/auth/logout', { method: 'POST' });
-    } catch (_) {}
+    try { await apiFetch('/v1/monitor/auth/logout', { method: 'POST' }); } catch (_) {}
     lockSession('');
   });
 
-  refreshBtn.addEventListener('click', () => {
-    refreshAll();
+  refreshBtn.addEventListener('click', () => refreshAll());
+
+  relSelect.addEventListener('change', async () => {
+    state.selectedRelId = relSelect.value;
+    await Promise.all([loadFeed(), loadCallLogs(), loadAllMediaCatalogs()]);
+    renderAll();
   });
 
-  filterTabs.addEventListener('click', (ev) => {
-    const btn = ev.target.closest('button.tab');
+  primaryPhoneTabs.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-ptab]');
     if (!btn) return;
-    for (const b of filterTabs.querySelectorAll('button.tab')) b.classList.remove('active');
-    btn.classList.add('active');
-    if (btn.dataset.filter) {
-      state.roleFilter = btn.dataset.filter;
-      state.typeFilter = 'ALL';
-    } else if (btn.dataset.type) {
-      state.roleFilter = 'ALL';
-      state.typeFilter = btn.dataset.type;
-    }
-    loadFeed();
+    state.phoneTab.PRIMARY = btn.dataset.ptab;
+    for (const b of primaryPhoneTabs.querySelectorAll('button')) b.classList.toggle('active', b === btn);
+    renderPhone('PRIMARY');
+  });
+
+  secondaryPhoneTabs.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-stab]');
+    if (!btn) return;
+    state.phoneTab.SECONDARY = btn.dataset.stab;
+    for (const b of secondaryPhoneTabs.querySelectorAll('button')) b.classList.toggle('active', b === btn);
+    renderPhone('SECONDARY');
+  });
+
+  consoleTabs.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-ctab]');
+    if (!btn) return;
+    state.consoleTab = btn.dataset.ctab;
+    for (const b of consoleTabs.querySelectorAll('button')) b.classList.toggle('active', b === btn);
+    renderConsoleFilters();
+    renderConsole();
   });
 
   let searchTimer = null;
-  searchInput.addEventListener('input', () => {
-    state.search = searchInput.value;
+  consoleSearch.addEventListener('input', () => {
+    state.search = consoleSearch.value;
     if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => loadFeed(), 180);
+    searchTimer = setTimeout(() => {
+      renderConsole();
+    }, 120);
   });
 
   async function refreshAll() {
-    await Promise.all([loadOverview(), loadFeed(), loadTraffic()]);
+    await loadOverview();
+    await Promise.all([loadFeed(), loadCallLogs(), loadTraffic(), loadAllMediaCatalogs()]);
+    renderAll();
   }
 
   async function loadOverview() {
     const resp = await apiFetch('/v1/monitor/overview');
     if (!resp.ok) return;
     state.overview = await resp.json();
+    const rels = state.overview.relationships || [];
+    if (!state.selectedRelId || !rels.some(r => r.relationship_id === state.selectedRelId)) {
+      const active = rels.find(r => r.status === 'ACTIVE') || rels[0];
+      state.selectedRelId = active ? active.relationship_id : '';
+    }
     renderOverview();
   }
 
   async function loadFeed() {
-    const params = new URLSearchParams({
-      source_role: state.roleFilter,
-      payload_type: state.typeFilter,
-      q: state.search,
-      limit: '150',
-    });
+    const params = new URLSearchParams({ limit: '200' });
+    if (state.selectedRelId) params.set('relationship_id', state.selectedRelId);
     const resp = await apiFetch('/v1/monitor/feed?' + params.toString());
     if (!resp.ok) return;
     const data = await resp.json();
-    state.items = data.items || [];
-    renderFeed();
+    state.feedItems = data.items || [];
+  }
+
+  async function loadCallLogs() {
+    const params = new URLSearchParams({ limit: '250' });
+    if (state.selectedRelId) params.set('relationship_id', state.selectedRelId);
+    const resp = await apiFetch('/v1/monitor/call-logs?' + params.toString());
+    if (!resp.ok) return;
+    const data = await resp.json();
+    state.callLogs = data.calls || [];
   }
 
   async function loadTraffic() {
-    const resp = await apiFetch('/v1/monitor/traffic?limit=150');
+    const resp = await apiFetch('/v1/monitor/traffic?limit=200');
     if (!resp.ok) return;
     const data = await resp.json();
-    state.logs = data.logs || [];
-    renderTraffic();
+    state.trafficLogs = data.logs || [];
+  }
+
+  async function loadMediaCatalog(role) {
+    if (!state.selectedRelId) {
+      state.mediaCatalog[role] = { items: [], cached_count: 0, item_count: 0 };
+      return;
+    }
+    const params = new URLSearchParams({ relationship_id: state.selectedRelId, role });
+    const resp = await apiFetch('/v1/monitor/media/catalog?' + params.toString());
+    if (!resp.ok) return;
+    state.mediaCatalog[role] = await resp.json();
+  }
+
+  async function loadAllMediaCatalogs() {
+    await Promise.all([loadMediaCatalog('PRIMARY'), loadMediaCatalog('SECONDARY')]);
+  }
+
+  function currentRel() {
+    const rels = (state.overview && state.overview.relationships) || [];
+    return rels.find(r => r.relationship_id === state.selectedRelId) || null;
   }
 
   function renderOverview() {
     const ov = state.overview;
     if (!ov) return;
     const m = ov.metrics || {};
-    statRels.textContent = m.active_rels ?? 0;
-    statPrimaryTotal.textContent = m.primary_total ?? 0;
-    statDelivered.textContent = m.primary_delivered ?? 0;
-    statSecondaryArchived.textContent = m.secondary_archived ?? 0;
-    statSockets.textContent = ov.active_ws_connections ?? 0;
+    const totalNotifs = (m.primary_total || 0) + (m.secondary_archived || 0) + (m.replies_total || 0);
+    kpiRels.textContent = m.active_rels ?? 0;
+    kpiSocketsSub.textContent = (ov.active_ws_connections ?? 0) + ' live sockets';
+    kpiNotifs.textContent = totalNotifs;
+    kpiDeliveredSub.textContent = (m.primary_delivered || 0) + ' delivered · ' + (m.replies_total || 0) + ' replies';
+    kpiMedia.textContent = m.media_cached_count ?? 0;
 
-    devicesStrip.replaceChildren();
+    relSelect.replaceChildren();
     const rels = ov.relationships || [];
     if (rels.length === 0) {
-      const chip = el('div', 'rel-chip', 'No paired relationships recorded yet.');
-      devicesStrip.appendChild(chip);
-      return;
+      const opt = el('option', '', 'No paired connections yet');
+      opt.value = '';
+      relSelect.appendChild(opt);
+      relSelect.disabled = true;
+    } else {
+      relSelect.disabled = false;
+      for (const r of rels) {
+        const opt = el(
+          'option',
+          '',
+          r.primary_name + ' ⇄ ' + r.secondary_name + (r.status === 'ACTIVE' ? '' : ' (' + r.status + ')')
+        );
+        opt.value = r.relationship_id;
+        relSelect.appendChild(opt);
+      }
+      relSelect.value = state.selectedRelId;
     }
-    for (const r of rels) {
-      const chip = el('div', 'rel-chip');
-      const pDot = el('span', 'dot ' + (r.primary_online ? 'online' : ''));
-      const pName = el('strong', '', r.primary_name + ' (PRIMARY)');
-      const arrow = el('span', 'mono', '⇄');
-      const sDot = el('span', 'dot ' + (r.secondary_online ? 'online' : ''));
-      const sName = el('strong', '', r.secondary_name + ' (SECONDARY)');
-      const st = el('span', 'badge ' + (r.status === 'ACTIVE' ? 'delivered' : 'muted'), r.status);
-      chip.append(pDot, pName, arrow, sDot, sName, st);
-      devicesStrip.appendChild(chip);
+
+    const rel = currentRel();
+    if (!rel) {
+      stageRelLabel.textContent = 'Pair Primary and Secondary Android devices to start live mirroring.';
+      primaryDeviceName.textContent = 'Primary Phone';
+      primaryOnlineDot.className = 'dot';
+      primarySubText.textContent = 'Not paired';
+      primaryWsState.textContent = 'OFFLINE';
+      secondaryDeviceName.textContent = 'Secondary Phone';
+      secondaryOnlineDot.className = 'dot';
+      secondarySubText.textContent = 'Not paired';
+      secondaryWsState.textContent = 'OFFLINE';
+    } else {
+      stageRelLabel.textContent =
+        'Connection ' + rel.relationship_id.slice(0, 8) + ' · Epoch ' + rel.key_epoch + ' · ' + rel.status;
+      primaryDeviceName.textContent = rel.primary_name;
+      primaryOnlineDot.className = 'dot ' + (rel.primary_online ? 'online' : '');
+      primarySubText.textContent = rel.primary_online ? 'Connected via WebSocket' : 'Standby / Polling';
+      primaryWsState.textContent = rel.primary_online ? 'LIVE' : 'STANDBY';
+
+      secondaryDeviceName.textContent = rel.secondary_name;
+      secondaryOnlineDot.className = 'dot ' + (rel.secondary_online ? 'online' : '');
+      secondarySubText.textContent = rel.secondary_online ? 'Connected via WebSocket' : 'Standby / Polling';
+      secondaryWsState.textContent = rel.secondary_online ? 'LIVE' : 'STANDBY';
     }
   }
 
-  function renderFeed() {
-    feedList.replaceChildren();
-    feedCountLabel.textContent = state.items.length + ' message' + (state.items.length === 1 ? '' : 's');
-    if (state.items.length === 0) {
-      feedList.appendChild(el('div', 'empty', 'No matching notifications found.'));
-      return;
+  function renderAll() {
+    renderOverview();
+    kpiCalls.textContent = state.callLogs.length;
+    renderPhone('PRIMARY');
+    renderPhone('SECONDARY');
+    renderConsoleFilters();
+    renderConsole();
+  }
+
+  function itemsForPhone(role) {
+    if (role === 'PRIMARY') {
+      return state.feedItems.filter(it => it.stream === 'PRIMARY_TO_SECONDARY');
     }
-    for (const item of state.items) {
-      const card = el('article', 'notif-card');
+    return state.feedItems.filter(it => it.stream === 'SECONDARY_ARCHIVE' || it.stream === 'SECONDARY_TO_PRIMARY');
+  }
 
-      const top = el('div', 'notif-top');
-      const left = el('div', 'notif-meta-left');
-      const right = el('div', 'notif-meta-right');
+  function callsForPhone(role) {
+    return state.callLogs.filter(c => c.source_role === role);
+  }
 
-      const isPrimary = item.stream === 'PRIMARY_TO_SECONDARY';
-      left.appendChild(
+  function renderPhone(role) {
+    const viewport = role === 'PRIMARY' ? primaryViewport : secondaryViewport;
+    const tab = state.phoneTab[role];
+    viewport.replaceChildren();
+
+    if (tab === 'notifications') {
+      const list = itemsForPhone(role).filter(it => it.payload_type !== 'CALL_LOG');
+      if (list.length === 0) {
+        viewport.appendChild(el('div', 'empty-state', 'No notifications captured for this device yet.'));
+        return;
+      }
+      const stack = el('div', 'p-stack');
+      for (const it of list.slice(0, 80)) {
+        const card = el('div', 'p-notif');
+        const top = el('div', 'p-notif-top');
+        const appLabel = it.source_app_name || it.source_package || it.payload_type || 'Notification';
+        top.appendChild(el('span', 'p-notif-app', appLabel));
+        top.appendChild(el('span', 'mono', fmtClock(it.captured_at || it.accepted_at)));
+        card.appendChild(top);
+
+        card.appendChild(el('div', 'p-notif-title', it.readable ? (it.title || '(No title)') : 'Encrypted Envelope'));
+        if (it.readable && it.body) {
+          card.appendChild(el('div', 'p-notif-body', it.body));
+        } else if (!it.readable) {
+          card.appendChild(el('div', 'p-notif-body mono', 'SHA ' + (it.ciphertext_hash || '').slice(0, 18)));
+        }
+        if (it.calendar_location) {
+          card.appendChild(el('div', 'p-notif-foot', 'Location: ' + it.calendar_location));
+        }
+
+        const foot = el('div', 'p-notif-foot');
+        foot.appendChild(el('span', 'mono', '#' + it.sequence_number + ' · ' + (it.payload_type || 'NOTIFICATION')));
+        let statusText = it.status || '';
+        let statusCls = 'badge';
+        if (it.status === 'DEVICE_RECEIVED' || it.status === 'SENT_ON_PRIMARY') {
+          statusText = it.status === 'SENT_ON_PRIMARY' ? 'Sent' : 'Delivered';
+          statusCls = 'badge ok';
+        } else if (it.stream === 'SECONDARY_TO_PRIMARY') {
+          statusText = 'Reply · ' + (it.status || 'PENDING');
+          statusCls = 'badge solid';
+        } else if (it.status === 'ARCHIVED_SERVER_ONLY') {
+          statusText = 'Archived';
+        } else {
+          statusText = 'Relayed';
+          statusCls = 'badge warn';
+        }
+        foot.appendChild(el('span', statusCls, statusText));
+        card.appendChild(foot);
+        stack.appendChild(card);
+      }
+      viewport.appendChild(stack);
+    } else if (tab === 'calls') {
+      const list = callsForPhone(role);
+      if (list.length === 0) {
+        viewport.appendChild(el('div', 'empty-state', 'No call logs synced from this device yet.'));
+        return;
+      }
+      const stack = el('div', 'p-stack');
+      for (const c of list.slice(0, 100)) {
+        const row = el('div', 'p-call');
+        const main = el('div', 'p-call-main');
+        const nameNode = el('div', 'p-call-name' + (c.call_type === 'MISSED' ? ' missed' : ''), c.contact_name || c.phone_number);
+        const subText = (c.contact_name ? c.phone_number + ' · ' : '') + c.call_type + (c.duration_seconds > 0 ? ' · ' + fmtDuration(c.duration_seconds) : '');
+        main.appendChild(nameNode);
+        main.appendChild(el('div', 'p-call-sub', subText));
+
+        const right = el('div', 'p-call-right');
+        right.appendChild(el('div', 'mono', fmtClock(c.call_timestamp)));
+        right.appendChild(el('div', 'p-call-sub', fmtDateTime(c.call_timestamp).split(',')[0]));
+
+        row.append(main, right);
+        stack.appendChild(row);
+      }
+      viewport.appendChild(stack);
+    } else if (tab === 'gallery') {
+      const cat = state.mediaCatalog[role] || { items: [], cached_count: 0, item_count: 0 };
+      const bar = el('div', 'gallery-bar');
+      bar.appendChild(
         el(
           'span',
-          'badge ' + (isPrimary ? 'primary' : 'secondary'),
-          isPrimary ? 'PRIMARY -> SECONDARY' : 'SECONDARY -> PYTHON'
+          'gallery-bar-info mono',
+          cat.items.length + ' items · ' + (cat.cached_count || 0) + ' ready'
         )
       );
-      left.appendChild(
-        el('span', 'badge muted', (item.source_device_name || 'Device') + ' · #' + item.sequence_number)
-      );
-      if (item.payload_type && item.payload_type !== 'NOTIFICATION') {
-        left.appendChild(el('span', 'badge muted', item.payload_type));
+      const refBtn = el('button', 'btn-ghost btn-sm', cat.refresh_pending ? 'Refreshing...' : 'Refresh Gallery');
+      refBtn.type = 'button';
+      refBtn.disabled = !state.selectedRelId;
+      refBtn.addEventListener('click', () => triggerMediaRefresh(role, refBtn));
+      bar.appendChild(refBtn);
+      viewport.appendChild(bar);
+
+      if (!state.selectedRelId) {
+        viewport.appendChild(el('div', 'empty-state', 'No active connection selected.'));
+        return;
+      }
+      if (!cat.items || cat.items.length === 0) {
+        viewport.appendChild(el('div', 'empty-state', 'No gallery metadata yet. Tap "Refresh Gallery" while the phone is online.'));
+        return;
       }
 
-      if (item.status === 'DEVICE_RECEIVED') {
-        right.appendChild(el('span', 'badge delivered', 'DELIVERED'));
-      } else if (item.status === 'ARCHIVED_SERVER_ONLY') {
-        right.appendChild(el('span', 'badge secondary', 'SERVER ONLY'));
-      } else {
-        right.appendChild(el('span', 'badge pending', 'ON RELAY'));
-      }
-
-      top.append(left, right);
-      card.appendChild(top);
-
-      if (item.readable) {
-        const titleNode = el('div', 'notif-title', item.title || '(No title)');
-        card.appendChild(titleNode);
-        if (item.body) {
-          card.appendChild(el('div', 'notif-body', item.body));
+      const grid = el('div', 'media-grid');
+      for (const item of cat.items.slice(0, 90)) {
+        const tile = el('div', 'media-tile');
+        const src = thumbSrc(item.thumbnail_b64);
+        if (src) {
+          const img = document.createElement('img');
+          img.src = src;
+          img.alt = item.file_name || 'Media thumbnail';
+          tile.appendChild(img);
+        } else {
+          tile.appendChild(el('div', 'media-fallback', item.file_name || item.media_type));
         }
-        if (item.calendar_location) {
-          card.appendChild(el('div', 'panel-sub', 'Location: ' + item.calendar_location));
+
+        if (item.media_type === 'VIDEO') {
+          tile.appendChild(el('span', 'media-badge-kind', 'VIDEO'));
         }
-      } else {
-        card.appendChild(el('div', 'notif-title', 'Encrypted E2EE Notification Envelope'));
-        card.appendChild(
-          el(
-            'div',
-            'notif-body mono',
-            'Sent by an older client build without monitor preview. Ciphertext SHA-256: ' + (item.ciphertext_hash || '').slice(0, 24) + '...'
-          )
-        );
+
+        let badgeText = 'Fetch';
+        let badgeCls = 'media-badge-top';
+        if (item.fetch_status === 'READY' && item.downloadable) {
+          badgeText = 'Ready';
+          badgeCls = 'media-badge-top ready';
+        } else if (item.fetch_status === 'PENDING') {
+          badgeText = 'Fetching';
+          badgeCls = 'media-badge-top pending';
+        } else if (item.fetch_status === 'FAILED') {
+          badgeText = 'Retry';
+          badgeCls = 'media-badge-top failed';
+        }
+        tile.appendChild(el('span', badgeCls, badgeText));
+
+        const foot = el('div', 'media-tile-foot');
+        foot.appendChild(el('span', 'media-tile-name', item.file_name));
+        foot.appendChild(el('span', 'mono', fmtBytes(item.size_bytes)));
+        tile.appendChild(foot);
+
+        tile.addEventListener('click', () => openMediaItem(role, item));
+        grid.appendChild(tile);
       }
-
-      const foot = el('div', 'notif-foot');
-      const pkgText = item.source_app_name
-        ? (item.source_package ? item.source_app_name + ' (' + item.source_package + ')' : item.source_app_name)
-        : (item.source_package ? item.source_package : (item.source_category || 'notification'));
-      foot.appendChild(el('span', 'mono', pkgText));
-
-      const rightFoot = el('div', 'notif-meta-right');
-      rightFoot.appendChild(el('span', '', fmtTime(item.captured_at || item.accepted_at)));
-      if (item.readable && (item.title || item.body) && navigator.clipboard) {
-        const copyBtn = el('button', 'ghost', 'Copy');
-        copyBtn.type = 'button';
-        copyBtn.style.padding = '3px 8px';
-        copyBtn.style.fontSize = '11px';
-        copyBtn.addEventListener('click', async () => {
-          const textToCopy = [item.title, item.body].filter(Boolean).join('\n');
-          try {
-            await navigator.clipboard.writeText(textToCopy);
-            copyBtn.textContent = 'Copied';
-            setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
-          } catch (_) {}
-        });
-        rightFoot.appendChild(copyBtn);
-      }
-      foot.appendChild(rightFoot);
-      card.appendChild(foot);
-
-      feedList.appendChild(card);
+      viewport.appendChild(grid);
     }
   }
 
-  function renderTraffic() {
-    trafficList.replaceChildren();
-    trafficCountLabel.textContent = state.logs.length + ' frame' + (state.logs.length === 1 ? '' : 's');
-    if (state.logs.length === 0) {
-      trafficList.appendChild(el('div', 'empty', 'No relay traffic recorded yet.'));
+  async function triggerMediaRefresh(role, btnEl) {
+    if (!state.selectedRelId) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Requesting...';
+    }
+    try {
+      await apiFetch('/v1/monitor/media/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ relationship_id: state.selectedRelId, role }),
+      });
+      setTimeout(() => loadMediaCatalog(role).then(() => renderAll()), 1800);
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = 'Refresh Gallery';
+      }
+    }
+  }
+
+  async function requestMediaFromPhone(role, item) {
+    if (!state.selectedRelId) return;
+    item.fetch_status = 'PENDING';
+    renderPhone(role);
+    if (state.consoleTab === 'vault') renderConsole();
+
+    const resp = await apiFetch('/v1/monitor/media/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ relationship_id: state.selectedRelId, role, media_id: item.media_id }),
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data.status === 'READY') {
+      await loadMediaCatalog(role);
+      renderAll();
+      if (state.modalItem && state.modalItem.media_id === item.media_id && state.modalRole === role) {
+        const updated = (state.mediaCatalog[role].items || []).find(x => x.media_id === item.media_id) || item;
+        await renderModalContent(role, updated);
+      }
       return;
     }
-    for (const log of state.logs) {
-      const row = el('div', 'traffic-row');
-      const top = el('div', 'traffic-top');
-      const dirBadge = el('span', 'badge ' + (log.direction.includes('SECONDARY -> PYTHON') ? 'secondary' : 'primary'), log.direction);
-      const timeSpan = el('span', 'mono panel-sub', fmtClock(log.timestamp));
-      top.append(dirBadge, timeSpan);
-      row.appendChild(top);
 
-      const meta = el('div', 'mono', (log.method_or_type || '') + ' · ' + (log.device_name || log.device_id || 'server') + ' · ' + (log.status || ''));
-      row.appendChild(meta);
-      if (log.summary) {
-        row.appendChild(el('div', 'panel-sub', log.summary));
+    const pollKey = role + ':' + item.media_id;
+    if (state.mediaPollTimers[pollKey]) clearInterval(state.mediaPollTimers[pollKey]);
+    let tries = 0;
+    state.mediaPollTimers[pollKey] = setInterval(async () => {
+      tries += 1;
+      if (tries > 45 || !state.token) {
+        clearInterval(state.mediaPollTimers[pollKey]);
+        delete state.mediaPollTimers[pollKey];
+        return;
       }
-      trafficList.appendChild(row);
+      const stResp = await apiFetch(
+        '/v1/monitor/media/status/' + encodeURIComponent(item.media_id) +
+        '?relationship_id=' + encodeURIComponent(state.selectedRelId) +
+        '&role=' + encodeURIComponent(role)
+      );
+      if (!stResp.ok) return;
+      const st = await stResp.json();
+      if (st.status === 'READY' || st.status === 'FAILED') {
+        clearInterval(state.mediaPollTimers[pollKey]);
+        delete state.mediaPollTimers[pollKey];
+        await loadMediaCatalog(role);
+        await loadOverview();
+        renderAll();
+        if (state.modalItem && state.modalItem.media_id === item.media_id && state.modalRole === role) {
+          const updated = (state.mediaCatalog[role].items || []).find(x => x.media_id === item.media_id) || item;
+          await renderModalContent(role, updated);
+        }
+      }
+    }, 1500);
+  }
+
+  async function fetchAuthBlobUrl(role, mediaId, disposition) {
+    const url =
+      '/v1/monitor/media/download/' + encodeURIComponent(mediaId) +
+      '?relationship_id=' + encodeURIComponent(state.selectedRelId) +
+      '&role=' + encodeURIComponent(role) +
+      '&disposition=' + encodeURIComponent(disposition);
+    const resp = await apiFetch(url);
+    if (!resp.ok) throw new Error('Download failed (' + resp.status + ')');
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
+  }
+
+  async function triggerOriginalDownload(role, item) {
+    if (!item.downloadable && item.fetch_status !== 'READY') {
+      await openMediaItem(role, item);
+      return;
+    }
+    const blobUrl = await fetchAuthBlobUrl(role, item.media_id, 'attachment');
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = item.file_name || ('media_' + item.media_id);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+  }
+
+  function closeModal() {
+    mediaModal.classList.add('hidden');
+    modalStage.replaceChildren();
+    if (state.modalBlobUrl) {
+      URL.revokeObjectURL(state.modalBlobUrl);
+      state.modalBlobUrl = null;
+    }
+    state.modalItem = null;
+    state.modalRole = null;
+  }
+  modalCloseBtn.addEventListener('click', closeModal);
+  mediaModal.addEventListener('click', (ev) => {
+    if (ev.target === mediaModal) closeModal();
+  });
+
+  async function openMediaItem(role, item) {
+    state.modalRole = role;
+    state.modalItem = item;
+    mediaModal.classList.remove('hidden');
+    await renderModalContent(role, item);
+    if (!item.downloadable && item.fetch_status !== 'READY' && item.fetch_status !== 'PENDING') {
+      await requestMediaFromPhone(role, item);
+      await renderModalContent(role, item);
     }
   }
 
-  function matchesFilters(item) {
-    if (state.roleFilter === 'PRIMARY' && item.stream !== 'PRIMARY_TO_SECONDARY') return false;
-    if (state.roleFilter === 'SECONDARY' && item.stream !== 'SECONDARY_ARCHIVE') return false;
-    if (state.typeFilter !== 'ALL' && item.payload_type !== state.typeFilter) return false;
+  async function renderModalContent(role, item) {
+    modalRoleBadge.textContent = role;
+    modalTitle.textContent = item.file_name || item.media_id;
+    modalMeta.textContent =
+      (item.media_type || 'MEDIA') + ' · ' + fmtBytes(item.server_byte_size || item.size_bytes) +
+      (item.width && item.height ? (' · ' + item.width + '×' + item.height) : '') +
+      ' · ' + fmtDateTime(item.taken_at_epoch_ms);
+
+    if (state.modalBlobUrl) {
+      URL.revokeObjectURL(state.modalBlobUrl);
+      state.modalBlobUrl = null;
+    }
+    modalStage.replaceChildren();
+
+    if (item.downloadable || item.fetch_status === 'READY') {
+      modalRetryBtn.classList.add('hidden');
+      modalDownloadBtn.disabled = false;
+      modalDownloadBtn.textContent = 'Download Original';
+      modalDownloadBtn.onclick = () => triggerOriginalDownload(role, item);
+
+      const loading = el('div', 'modal-placeholder', 'Decrypting preview from server cache...');
+      modalStage.appendChild(loading);
+      try {
+        const blobUrl = await fetchAuthBlobUrl(role, item.media_id, 'inline');
+        state.modalBlobUrl = blobUrl;
+        modalStage.replaceChildren();
+        if ((item.mime_type || '').startsWith('video/') || item.media_type === 'VIDEO') {
+          const vid = document.createElement('video');
+          vid.src = blobUrl;
+          vid.controls = true;
+          vid.autoplay = false;
+          modalStage.appendChild(vid);
+        } else {
+          const img = document.createElement('img');
+          img.src = blobUrl;
+          img.alt = item.file_name || 'Media preview';
+          modalStage.appendChild(img);
+        }
+      } catch (err) {
+        modalStage.replaceChildren(el('div', 'modal-placeholder', 'Preview unavailable: ' + err.message));
+      }
+    } else {
+      modalDownloadBtn.disabled = true;
+      modalDownloadBtn.textContent = item.fetch_status === 'PENDING' ? 'Fetching from phone...' : 'Waiting for upload';
+      modalRetryBtn.classList.remove('hidden');
+      modalRetryBtn.textContent = item.fetch_status === 'PENDING' ? 'Re-request Upload' : 'Fetch From Phone';
+      modalRetryBtn.onclick = () => requestMediaFromPhone(role, item);
+
+      const box = el('div', 'modal-placeholder');
+      const previewThumb = thumbSrc(item.thumbnail_b64);
+      if (previewThumb) {
+        const tImg = document.createElement('img');
+        tImg.src = previewThumb;
+        tImg.style.maxHeight = '180px';
+        tImg.style.borderRadius = '12px';
+        tImg.style.opacity = '0.65';
+        box.appendChild(tImg);
+      }
+      const msg =
+        item.fetch_status === 'PENDING'
+          ? 'Requested original media from ' + role.toLowerCase() + ' phone. Waiting for device upload...'
+          : (item.fetch_status === 'FAILED'
+            ? ('Upload failed: ' + (item.error_reason || 'Device offline or permission denied'))
+            : 'Original file resides on the phone. Tap "Fetch From Phone" to upload and download.');
+      box.appendChild(el('div', '', msg));
+      modalStage.appendChild(box);
+    }
+  }
+
+  // Console Filters & Rendering
+  function renderConsoleFilters() {
+    consoleSubFilters.replaceChildren();
+    const addPill = (label, active, onClick) => {
+      const b = el('button', 'filter-pill' + (active ? ' active' : ''), label);
+      b.type = 'button';
+      b.addEventListener('click', onClick);
+      consoleSubFilters.appendChild(b);
+    };
+
+    if (state.consoleTab === 'activity') {
+      addPill('All Devices', state.activityRole === 'ALL', () => { state.activityRole = 'ALL'; renderConsoleFilters(); renderConsole(); });
+      addPill('Primary', state.activityRole === 'PRIMARY', () => { state.activityRole = 'PRIMARY'; renderConsoleFilters(); renderConsole(); });
+      addPill('Secondary', state.activityRole === 'SECONDARY', () => { state.activityRole = 'SECONDARY'; renderConsoleFilters(); renderConsole(); });
+      addPill('All Types', state.activityType === 'ALL', () => { state.activityType = 'ALL'; renderConsoleFilters(); renderConsole(); });
+      addPill('Notifications', state.activityType === 'NOTIFICATION', () => { state.activityType = 'NOTIFICATION'; renderConsoleFilters(); renderConsole(); });
+      addPill('Call Events', state.activityType === 'CALL_LOG', () => { state.activityType = 'CALL_LOG'; renderConsoleFilters(); renderConsole(); });
+      addPill('Calendar', state.activityType === 'CALENDAR_EVENT', () => { state.activityType = 'CALENDAR_EVENT'; renderConsoleFilters(); renderConsole(); });
+      addPill('Replies', state.activityType === 'REPLY_COMMAND', () => { state.activityType = 'REPLY_COMMAND'; renderConsoleFilters(); renderConsole(); });
+    } else if (state.consoleTab === 'calls') {
+      addPill('Both Devices', state.callRole === 'ALL', () => { state.callRole = 'ALL'; renderConsoleFilters(); renderConsole(); });
+      addPill('Primary', state.callRole === 'PRIMARY', () => { state.callRole = 'PRIMARY'; renderConsoleFilters(); renderConsole(); });
+      addPill('Secondary', state.callRole === 'SECONDARY', () => { state.callRole = 'SECONDARY'; renderConsoleFilters(); renderConsole(); });
+      addPill('All Calls', state.callType === 'ALL', () => { state.callType = 'ALL'; renderConsoleFilters(); renderConsole(); });
+      addPill('Incoming', state.callType === 'INCOMING', () => { state.callType = 'INCOMING'; renderConsoleFilters(); renderConsole(); });
+      addPill('Outgoing', state.callType === 'OUTGOING', () => { state.callType = 'OUTGOING'; renderConsoleFilters(); renderConsole(); });
+      addPill('Missed', state.callType === 'MISSED', () => { state.callType = 'MISSED'; renderConsoleFilters(); renderConsole(); });
+    } else if (state.consoleTab === 'vault') {
+      addPill('Both Devices', state.vaultRole === 'ALL', () => { state.vaultRole = 'ALL'; renderConsoleFilters(); renderConsole(); });
+      addPill('Primary Media', state.vaultRole === 'PRIMARY', () => { state.vaultRole = 'PRIMARY'; renderConsoleFilters(); renderConsole(); });
+      addPill('Secondary Media', state.vaultRole === 'SECONDARY', () => { state.vaultRole = 'SECONDARY'; renderConsoleFilters(); renderConsole(); });
+      addPill('Ready Only', state.vaultOnlyReady, () => { state.vaultOnlyReady = !state.vaultOnlyReady; renderConsoleFilters(); renderConsole(); });
+    } else if (state.consoleTab === 'wire') {
+      addPill('Live Relay Stream (' + state.trafficLogs.length + ')', true, () => {});
+    }
+  }
+
+  function renderConsole() {
+    consoleBody.replaceChildren();
     const q = state.search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      (item.title || '').toLowerCase().includes(q) ||
-      (item.body || '').toLowerCase().includes(q) ||
-      (item.source_package || '').toLowerCase().includes(q) ||
-      (item.source_device_name || '').toLowerCase().includes(q)
-    );
+
+    if (state.consoleTab === 'activity') {
+      const items = state.feedItems.filter(it => {
+        if (state.activityRole !== 'ALL' && it.source_role !== state.activityRole) return false;
+        if (state.activityType !== 'ALL' && it.payload_type !== state.activityType) return false;
+        if (!q) return true;
+        return (
+          (it.title || '').toLowerCase().includes(q) ||
+          (it.body || '').toLowerCase().includes(q) ||
+          (it.source_app_name || '').toLowerCase().includes(q) ||
+          (it.source_package || '').toLowerCase().includes(q) ||
+          (it.source_device_name || '').toLowerCase().includes(q) ||
+          (it.call_number || '').toLowerCase().includes(q) ||
+          (it.call_contact_name || '').toLowerCase().includes(q)
+        );
+      });
+      consoleCountLabel.textContent = items.length + ' event' + (items.length === 1 ? '' : 's');
+      if (items.length === 0) {
+        consoleBody.appendChild(el('div', 'empty-state', 'No matching live events found.'));
+        return;
+      }
+      for (const it of items) {
+        const row = el('div', 'activity-row');
+        const head = el('div', 'activity-head');
+        const left = el('div', 'pill-row');
+        left.appendChild(el('span', 'badge solid', it.source_role || 'DEVICE'));
+        left.appendChild(el('span', 'badge', (it.source_device_name || 'Device') + ' · #' + it.sequence_number));
+        left.appendChild(el('span', 'badge', it.payload_type || 'NOTIFICATION'));
+        if (it.source_app_name || it.source_package) {
+          left.appendChild(el('span', 'badge', it.source_app_name || it.source_package));
+        }
+
+        const right = el('div', 'pill-row');
+        const stCls = (it.status === 'DEVICE_RECEIVED' || it.status === 'SENT_ON_PRIMARY') ? 'badge ok' : (it.status === 'SERVER_ACCEPTED' || it.status === 'PENDING' ? 'badge warn' : 'badge');
+        right.appendChild(el('span', stCls, it.status));
+        right.appendChild(el('span', 'mono kpi-sub', fmtDateTime(it.captured_at || it.accepted_at)));
+        head.append(left, right);
+        row.appendChild(head);
+
+        row.appendChild(el('div', 'activity-title', it.readable ? (it.title || '(No title)') : 'Encrypted E2EE Envelope'));
+        if (it.readable && it.body) {
+          row.appendChild(el('div', 'activity-body', it.body));
+        } else if (!it.readable) {
+          row.appendChild(el('div', 'activity-body mono', 'Ciphertext SHA-256: ' + (it.ciphertext_hash || '').slice(0, 32)));
+        }
+        consoleBody.appendChild(row);
+      }
+    } else if (state.consoleTab === 'calls') {
+      const calls = state.callLogs.filter(c => {
+        if (state.callRole !== 'ALL' && c.source_role !== state.callRole) return false;
+        if (state.callType !== 'ALL' && c.call_type !== state.callType) return false;
+        if (!q) return true;
+        return (
+          (c.phone_number || '').toLowerCase().includes(q) ||
+          (c.contact_name || '').toLowerCase().includes(q) ||
+          (c.source_device_name || '').toLowerCase().includes(q) ||
+          (c.call_type || '').toLowerCase().includes(q)
+        );
+      });
+      consoleCountLabel.textContent = calls.length + ' call' + (calls.length === 1 ? '' : 's');
+      if (calls.length === 0) {
+        consoleBody.appendChild(el('div', 'empty-state', 'No call logs synced yet.'));
+        return;
+      }
+      const tbl = el('table', 'mono-table');
+      const thead = document.createElement('thead');
+      const htr = document.createElement('tr');
+      for (const h of ['Device', 'Contact / Number', 'Type', 'Duration', 'Time']) htr.appendChild(el('th', '', h));
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+
+      const tbody = document.createElement('tbody');
+      for (const c of calls) {
+        const tr = document.createElement('tr');
+        const tdDev = document.createElement('td');
+        tdDev.appendChild(el('span', 'badge solid', c.source_role));
+        tdDev.appendChild(document.createTextNode(' ' + (c.source_device_name || '')));
+        tr.appendChild(tdDev);
+
+        const tdWho = document.createElement('td');
+        tdWho.appendChild(el('div', '', c.contact_name || c.phone_number));
+        if (c.contact_name) tdWho.appendChild(el('div', 'mono kpi-sub', c.phone_number));
+        tr.appendChild(tdWho);
+
+        const tdType = document.createElement('td');
+        const tCls = c.call_type === 'MISSED' ? 'badge err' : (c.call_type === 'OUTGOING' ? 'badge ok' : 'badge');
+        tdType.appendChild(el('span', tCls, c.call_type));
+        tr.appendChild(tdType);
+
+        tr.appendChild(el('td', 'mono', c.duration_seconds > 0 ? fmtDuration(c.duration_seconds) : '-'));
+        tr.appendChild(el('td', 'mono', fmtDateTime(c.call_timestamp)));
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      consoleBody.appendChild(tbl);
+    } else if (state.consoleTab === 'vault') {
+      const combined = [];
+      for (const r of ['PRIMARY', 'SECONDARY']) {
+        if (state.vaultRole !== 'ALL' && state.vaultRole !== r) continue;
+        for (const it of (state.mediaCatalog[r]?.items || [])) {
+          if (state.vaultOnlyReady && !(it.downloadable || it.fetch_status === 'READY')) continue;
+          if (q && !(it.file_name || '').toLowerCase().includes(q) && !(it.mime_type || '').toLowerCase().includes(q)) continue;
+          combined.push({ role: r, item: it });
+        }
+      }
+      combined.sort((a, b) => (b.item.taken_at_epoch_ms || 0) - (a.item.taken_at_epoch_ms || 0));
+      consoleCountLabel.textContent = combined.length + ' file' + (combined.length === 1 ? '' : 's');
+      if (combined.length === 0) {
+        consoleBody.appendChild(el('div', 'empty-state', 'No media items match the current filter.'));
+        return;
+      }
+      const tbl = el('table', 'mono-table');
+      const thead = document.createElement('thead');
+      const htr = document.createElement('tr');
+      for (const h of ['Preview', 'File', 'Device', 'Size', 'Status', 'Actions']) htr.appendChild(el('th', '', h));
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+
+      const tbody = document.createElement('tbody');
+      for (const entry of combined.slice(0, 150)) {
+        const { role, item } = entry;
+        const tr = document.createElement('tr');
+        const tdThumb = document.createElement('td');
+        const src = thumbSrc(item.thumbnail_b64);
+        if (src) {
+          const img = document.createElement('img');
+          img.className = 'vault-thumb';
+          img.src = src;
+          img.alt = item.file_name;
+          tdThumb.appendChild(img);
+        } else {
+          tdThumb.appendChild(el('span', 'badge', item.media_type));
+        }
+        tr.appendChild(tdThumb);
+
+        const tdFile = document.createElement('td');
+        tdFile.appendChild(el('div', '', item.file_name));
+        tdFile.appendChild(el('div', 'mono kpi-sub', item.mime_type || item.media_type));
+        tr.appendChild(tdFile);
+
+        const tdRole = document.createElement('td');
+        tdRole.appendChild(el('span', 'badge solid', role));
+        tr.appendChild(tdRole);
+
+        tr.appendChild(el('td', 'mono', fmtBytes(item.server_byte_size || item.size_bytes)));
+
+        const tdStat = document.createElement('td');
+        const ready = item.downloadable || item.fetch_status === 'READY';
+        const stCls = ready ? 'badge ok' : (item.fetch_status === 'PENDING' ? 'badge warn' : (item.fetch_status === 'FAILED' ? 'badge err' : 'badge'));
+        tdStat.appendChild(el('span', stCls, ready ? 'READY' : item.fetch_status));
+        tr.appendChild(tdStat);
+
+        const tdAct = document.createElement('td');
+        const actWrap = el('div', 'pill-row');
+        const prevBtn = el('button', 'btn-ghost btn-sm', ready ? 'Preview' : (item.fetch_status === 'PENDING' ? 'Waiting...' : 'Fetch'));
+        prevBtn.type = 'button';
+        prevBtn.addEventListener('click', () => openMediaItem(role, item));
+        actWrap.appendChild(prevBtn);
+
+        if (ready) {
+          const dlBtn = el('button', 'btn-solid btn-sm', 'Download');
+          dlBtn.type = 'button';
+          dlBtn.addEventListener('click', () => triggerOriginalDownload(role, item));
+          actWrap.appendChild(dlBtn);
+        }
+        tdAct.appendChild(actWrap);
+        tr.appendChild(tdAct);
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      consoleBody.appendChild(tbl);
+    } else if (state.consoleTab === 'wire') {
+      const logs = state.trafficLogs.filter(l => {
+        if (!q) return true;
+        return (
+          (l.direction || '').toLowerCase().includes(q) ||
+          (l.method_or_type || '').toLowerCase().includes(q) ||
+          (l.device_name || '').toLowerCase().includes(q) ||
+          (l.status || '').toLowerCase().includes(q) ||
+          (l.summary || '').toLowerCase().includes(q)
+        );
+      });
+      consoleCountLabel.textContent = logs.length + ' frame' + (logs.length === 1 ? '' : 's');
+      if (logs.length === 0) {
+        consoleBody.appendChild(el('div', 'empty-state', 'Waiting for live server wire traffic...'));
+        return;
+      }
+      for (const l of logs) {
+        const row = el('div', 'wire-row');
+        row.appendChild(el('span', 'mono kpi-sub', fmtTimeSec(l.timestamp)));
+        row.appendChild(el('span', 'badge', l.direction || '-'));
+        row.appendChild(el('span', 'mono', l.method_or_type || '-'));
+        row.appendChild(el('span', '', (l.device_name ? ('[' + l.device_name + '] ') : '') + (l.summary || '')));
+        row.appendChild(el('span', 'badge', l.status || '-'));
+        consoleBody.appendChild(row);
+      }
+    }
   }
 
   async function connectWs() {
     if (!state.token) return;
-    if (state.ws) {
-      try { state.ws.close(); } catch (_) {}
-      state.ws = null;
-    }
+    if (state.ws) { try { state.ws.close(); } catch (_) {} state.ws = null; }
     try {
       const resp = await apiFetch('/v1/monitor/ws-ticket', { method: 'POST' });
       if (!resp.ok) throw new Error('ticket failed');
       const { ticket } = await resp.json();
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = proto + '//' + window.location.host + '/v1/monitor/ws?ticket=' + encodeURIComponent(ticket);
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(proto + '//' + window.location.host + '/v1/monitor/ws?ticket=' + encodeURIComponent(ticket));
       state.ws = ws;
 
       ws.onopen = () => {
@@ -5239,9 +7701,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
         wsLabel.textContent = 'Live Stream';
         if (state.pingTimer) clearInterval(state.pingTimer);
         state.pingTimer = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'PING' }));
-          }
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'PING' }));
         }, 25000);
       };
 
@@ -5249,27 +7709,45 @@ MONITOR_HTML = r"""<!DOCTYPE html>
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'NOTIFICATION' && msg.item) {
-            if (matchesFilters(msg.item)) {
-              state.items = [msg.item, ...state.items.filter(x => x.event_id !== msg.item.event_id)].slice(0, 200);
-              renderFeed();
-            }
-            loadOverview();
-          } else if (msg.type === 'RECEIPT' && msg.event_id) {
-            let changed = false;
-            state.items = state.items.map((it) => {
-              if (it.event_id === msg.event_id) {
-                changed = true;
-                return Object.assign({}, it, { status: 'DEVICE_RECEIVED', recipient_received_at: msg.recipient_received_at });
+            if (!state.selectedRelId || msg.item.relationship_id === state.selectedRelId) {
+              state.feedItems = [msg.item, ...state.feedItems.filter(x => x.event_id !== msg.item.event_id)].slice(0, 220);
+              if (msg.item.payload_type === 'CALL_LOG') {
+                loadCallLogs().then(() => renderAll());
+              } else {
+                renderAll();
               }
-              return it;
-            });
-            if (changed) renderFeed();
-            loadOverview();
+            }
+            loadOverview().then(() => renderOverview());
+          } else if (msg.type === 'RECEIPT' && msg.event_id) {
+            state.feedItems = state.feedItems.map(it =>
+              it.event_id === msg.event_id
+                ? Object.assign({}, it, { status: msg.status || 'DEVICE_RECEIVED', recipient_received_at: msg.recipient_received_at })
+                : it
+            );
+            renderAll();
+            loadOverview().then(() => renderOverview());
           } else if (msg.type === 'TRAFFIC' && msg.log) {
-            state.logs = [msg.log, ...state.logs].slice(0, 250);
-            renderTraffic();
+            state.trafficLogs = [msg.log, ...state.trafficLogs].slice(0, 250);
+            if (state.consoleTab === 'wire') renderConsole();
           } else if (msg.type === 'DEVICE_UPDATE') {
-            loadOverview();
+            loadOverview().then(() => renderOverview());
+          } else if (msg.type === 'MEDIA_CATALOG_UPDATED' || msg.type === 'MEDIA_STATUS') {
+            if (!state.selectedRelId || msg.relationship_id === state.selectedRelId) {
+              const targetRole = msg.device_role === 'SECONDARY' ? 'SECONDARY' : 'PRIMARY';
+              loadMediaCatalog(targetRole).then(async () => {
+                await loadOverview();
+                renderAll();
+                if (
+                  msg.type === 'MEDIA_STATUS' &&
+                  state.modalItem &&
+                  state.modalRole === targetRole &&
+                  state.modalItem.media_id === msg.media_id
+                ) {
+                  const updated = (state.mediaCatalog[targetRole].items || []).find(x => x.media_id === msg.media_id);
+                  if (updated) await renderModalContent(targetRole, updated);
+                }
+              });
+            }
           }
         } catch (_) {}
       };
@@ -5277,20 +7755,13 @@ MONITOR_HTML = r"""<!DOCTYPE html>
       ws.onclose = () => {
         wsDot.className = 'dot warn';
         wsLabel.textContent = 'Reconnecting...';
-        if (state.pingTimer) {
-          clearInterval(state.pingTimer);
-          state.pingTimer = null;
-        }
-        if (state.token) {
-          state.reconnectTimer = setTimeout(connectWs, 3000);
-        }
+        if (state.pingTimer) { clearInterval(state.pingTimer); state.pingTimer = null; }
+        if (state.token) state.reconnectTimer = setTimeout(connectWs, 3000);
       };
     } catch (_) {
       wsDot.className = 'dot warn';
       wsLabel.textContent = 'Polling fallback';
-      if (state.token) {
-        state.reconnectTimer = setTimeout(connectWs, 5000);
-      }
+      if (state.token) state.reconnectTimer = setTimeout(connectWs, 5000);
     }
   }
 
@@ -5316,7 +7787,8 @@ async def monitor_frontend():
                 "script-src 'unsafe-inline'; "
                 "style-src 'unsafe-inline'; "
                 "connect-src 'self' ws: wss:; "
-                "img-src 'self' data:;"
+                "img-src 'self' data: blob:; "
+                "media-src 'self' blob:;"
             ),
         },
     )
