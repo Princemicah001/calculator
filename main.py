@@ -95,6 +95,38 @@ def verify_ecdsa_signature(pub_key_b64: str, canonical: bytes, signature_b64: st
         return False
 
 
+def derive_device_id_from_pubkey(pub_key_b64: str) -> str | None:
+    try:
+        raw = base64.b64decode(pub_key_b64.strip(), validate=True)
+        if not raw:
+            return None
+        return "dev_" + hashlib.sha256(raw).digest()[:16].hex()
+    except Exception:
+        return None
+
+
+def canonical_handshake_bytes(
+    relationship_id: str,
+    primary_device_id: str,
+    primary_pub_b64: str,
+    secondary_device_id: str,
+    secondary_pub_b64: str,
+    handshake_created_at: int,
+) -> bytes:
+    canonical = "|".join(
+        [
+            "PBv1-HANDSHAKE",
+            relationship_id.strip(),
+            primary_device_id.strip(),
+            primary_pub_b64.strip(),
+            secondary_device_id.strip(),
+            secondary_pub_b64.strip(),
+            str(int(handshake_created_at)),
+        ]
+    )
+    return canonical.encode("utf-8")
+
+
 # ---------------------------------------------------------------------------
 # SQLite Durable Persistence (WAL Mode)
 # ---------------------------------------------------------------------------
@@ -558,6 +590,18 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE discovered_devices ADD COLUMN permissions_ready INTEGER NOT NULL DEFAULT 0"
             )
+
+        rel_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(device_relationships)").fetchall()
+        }
+        for col_name, col_type in (
+            ("pairing_session_id", "TEXT"),
+            ("handshake_created_at", "INTEGER"),
+            ("primary_handshake_sig", "TEXT"),
+            ("secondary_handshake_sig", "TEXT"),
+        ):
+            if col_name not in rel_cols:
+                conn.execute(f"ALTER TABLE device_relationships ADD COLUMN {col_name} {col_type}")
     finally:
         conn.close()
 
@@ -791,6 +835,34 @@ class MonitorMediaRequestBody(BaseModel):
     relationship_id: str
     role: Literal["PRIMARY", "SECONDARY"]
     media_id: str
+
+
+class RelationshipHandshakeUploadRequest(BaseModel):
+    protocol_version: int = 1
+    relationship_id: str
+    pairing_session_id: str = ""
+    device_name: str = ""
+    handshake_created_at: int
+    handshake_signature: str
+    peer_handshake_signature: str | None = None
+
+
+class RelationshipRestoreRequest(BaseModel):
+    protocol_version: int = 1
+    relationship_id: str
+    caller_device_id: str
+    caller_auth_token_sha256: str
+    primary_device_id: str
+    primary_device_name: str
+    primary_identity_public_key: str
+    secondary_device_id: str
+    secondary_device_name: str
+    secondary_identity_public_key: str
+    handshake_created_at: int
+    pairing_session_id: str = ""
+    key_epoch: int = 1
+    primary_handshake_signature: str
+    secondary_handshake_signature: str
 
 
 # ---------------------------------------------------------------------------
@@ -1051,6 +1123,19 @@ class WebSocketHub:
                 await ws.close(code=4403, reason="Relationship revoked")
             except Exception:
                 pass
+
+    async def broadcast_handshake_updated(self, relationship_id: str, sender_role: str | None = None) -> None:
+        target_role = None if sender_role is None else ("SECONDARY" if sender_role == "PRIMARY" else "PRIMARY")
+        frame = json.dumps(
+            {
+                "type": "HANDSHAKE_UPDATED",
+                "relationship_id": relationship_id,
+                "timestamp": now_ms(),
+            }
+        )
+        for _, role, ws in list(self.rooms.get(relationship_id, [])):
+            if target_role is None or role == target_role:
+                await self._safe_send(relationship_id, ws, frame)
 
 
 def fingerprint_from_pubkey(pub_key_b64: str) -> str:
@@ -2083,10 +2168,11 @@ async def complete_pairing(request: Request):
         conn.execute(
             """
             INSERT INTO device_relationships (
-                relationship_id, primary_device_id, secondary_device_id, key_epoch, status, created_at
-            ) VALUES (?, ?, ?, 1, 'ACTIVE', ?)
+                relationship_id, primary_device_id, secondary_device_id, key_epoch, status, created_at,
+                pairing_session_id, handshake_created_at
+            ) VALUES (?, ?, ?, 1, 'ACTIVE', ?, ?, ?)
             """,
-            (relationship_id, sess["primary_device_id"], req.secondary_device_id, current),
+            (relationship_id, sess["primary_device_id"], req.secondary_device_id, current, req.pairing_session_id, current),
         )
         conn.execute(
             "INSERT INTO sync_metadata (relationship_id, highest_accepted_sequence, expired_sequence_floor) VALUES (?, 0, 0)",
@@ -2145,6 +2231,7 @@ async def complete_pairing(request: Request):
         "spake2_message_a": sess["spake2_message_a"],
         "secondary_token": sec_token,
         "key_epoch": 1,
+        "created_at": current,
     }
 
 
@@ -2187,6 +2274,14 @@ async def poll_pairing_status(session_id: str, request: Request):
         ).fetchone()
         if not row:
             raise RelayError(404, "INVALID_EVENT", "Pairing session not found")
+        rel_created_at: int | None = None
+        if row["relationship_id"]:
+            rel_row = conn.execute(
+                "SELECT COALESCE(handshake_created_at, created_at) AS ts FROM device_relationships WHERE relationship_id = ?",
+                (row["relationship_id"],),
+            ).fetchone()
+            if rel_row:
+                rel_created_at = int(rel_row["ts"])
         return {
             "pairing_session_id": session_id,
             "completed": bool(row["completed"]),
@@ -2197,6 +2292,7 @@ async def poll_pairing_status(session_id: str, request: Request):
             "spake2_message_b": row["spake2_message_b"],
             "key_confirmation_mac_b": row["key_confirmation_mac_b"],
             "identity_signature_b": row["identity_signature_b"],
+            "created_at": rel_created_at,
         }
 
 
@@ -3303,6 +3399,412 @@ async def device_status(request: Request):
         "pending_count": pending,
         "peer_online": peer_online,
         "peer_last_seen_at": peer_last_seen_at,
+        "server_time": current,
+    }
+
+
+def _build_handshake_response(conn: sqlite3.Connection, relationship_id: str, current: int) -> dict[str, Any]:
+    rel = conn.execute(
+        """
+        SELECT relationship_id, primary_device_id, secondary_device_id, key_epoch, status,
+               created_at, pairing_session_id, handshake_created_at,
+               primary_handshake_sig, secondary_handshake_sig
+        FROM device_relationships
+        WHERE relationship_id = ?
+        """,
+        (relationship_id,),
+    ).fetchone()
+    if not rel:
+        raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+    p_dev = conn.execute(
+        "SELECT device_name, identity_public_key FROM devices WHERE device_id = ?",
+        (rel["primary_device_id"],),
+    ).fetchone()
+    s_dev = conn.execute(
+        "SELECT device_name, identity_public_key FROM devices WHERE device_id = ?",
+        (rel["secondary_device_id"],),
+    ).fetchone()
+    return {
+        "relationship_id": rel["relationship_id"],
+        "status": rel["status"],
+        "primary_device_id": rel["primary_device_id"],
+        "primary_device_name": (p_dev["device_name"] if p_dev else "") or "",
+        "primary_identity_public_key": (p_dev["identity_public_key"] if p_dev else "") or "",
+        "secondary_device_id": rel["secondary_device_id"],
+        "secondary_device_name": (s_dev["device_name"] if s_dev else "") or "",
+        "secondary_identity_public_key": (s_dev["identity_public_key"] if s_dev else "") or "",
+        "handshake_created_at": rel["handshake_created_at"] or rel["created_at"],
+        "pairing_session_id": rel["pairing_session_id"] or "",
+        "key_epoch": int(rel["key_epoch"] or 1),
+        "primary_handshake_signature": rel["primary_handshake_sig"],
+        "secondary_handshake_signature": rel["secondary_handshake_sig"],
+        "server_time": current,
+    }
+
+
+@app.post("/v1/relationships/handshake")
+async def upload_relationship_handshake(request: Request):
+    raw = await request.body()
+    device = authenticate_headers(dict(request.headers), "POST", "/v1/relationships/handshake", raw)
+    req = RelationshipHandshakeUploadRequest.model_validate_json(raw)
+    if req.protocol_version != PROTOCOL_VERSION:
+        raise RelayError(426, "UNSUPPORTED_PROTOCOL", "Unsupported protocol version")
+
+    current = now_ms()
+    sender_role: str | None = None
+    updated_sig = False
+    with db_tx() as conn:
+        rel = conn.execute(
+            """
+            SELECT relationship_id, primary_device_id, secondary_device_id, key_epoch, status,
+                   created_at, pairing_session_id, handshake_created_at,
+                   primary_handshake_sig, secondary_handshake_sig
+            FROM device_relationships
+            WHERE relationship_id = ?
+            """,
+            (req.relationship_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+        if rel["status"] != "ACTIVE":
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+        if device["device_id"] not in (rel["primary_device_id"], rel["secondary_device_id"]):
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Device is not part of this relationship")
+
+        is_primary = device["device_id"] == rel["primary_device_id"]
+        sender_role = "PRIMARY" if is_primary else "SECONDARY"
+
+        clean_name = req.device_name.strip()[:48]
+        if clean_name:
+            conn.execute(
+                "UPDATE devices SET device_name = ? WHERE device_id = ?",
+                (clean_name, device["device_id"]),
+            )
+
+        p_dev = conn.execute(
+            "SELECT identity_public_key FROM devices WHERE device_id = ?",
+            (rel["primary_device_id"],),
+        ).fetchone()
+        s_dev = conn.execute(
+            "SELECT identity_public_key FROM devices WHERE device_id = ?",
+            (rel["secondary_device_id"],),
+        ).fetchone()
+        if not p_dev or not s_dev:
+            raise RelayError(404, "INVALID_DESTINATION", "Device record not found")
+        p_pub = p_dev["identity_public_key"]
+        s_pub = s_dev["identity_public_key"]
+        caller_pub = p_pub if is_primary else s_pub
+        peer_pub = s_pub if is_primary else p_pub
+
+        existing_ts = int(rel["handshake_created_at"] or 0)
+        has_any_sig = bool(rel["primary_handshake_sig"] or rel["secondary_handshake_sig"])
+        if existing_ts > 0 and has_any_sig:
+            effective_ts = existing_ts
+        elif req.handshake_created_at > 0:
+            effective_ts = req.handshake_created_at
+        else:
+            effective_ts = existing_ts or int(rel["created_at"])
+
+        effective_session_id = (rel["pairing_session_id"] or "").strip() or req.pairing_session_id.strip()[:64]
+        p_sig = rel["primary_handshake_sig"]
+        s_sig = rel["secondary_handshake_sig"]
+
+        canonical = canonical_handshake_bytes(
+            req.relationship_id,
+            rel["primary_device_id"],
+            p_pub,
+            rel["secondary_device_id"],
+            s_pub,
+            effective_ts,
+        )
+
+        if req.handshake_created_at == effective_ts and req.handshake_signature.strip():
+            if not verify_ecdsa_signature(caller_pub, canonical, req.handshake_signature.strip()):
+                raise RelayError(400, "INVALID_PAYLOAD", "Invalid caller handshake signature")
+            if is_primary:
+                if p_sig != req.handshake_signature.strip():
+                    p_sig = req.handshake_signature.strip()
+                    updated_sig = True
+            else:
+                if s_sig != req.handshake_signature.strip():
+                    s_sig = req.handshake_signature.strip()
+                    updated_sig = True
+
+            if req.peer_handshake_signature and req.peer_handshake_signature.strip():
+                if verify_ecdsa_signature(peer_pub, canonical, req.peer_handshake_signature.strip()):
+                    if is_primary and not s_sig:
+                        s_sig = req.peer_handshake_signature.strip()
+                        updated_sig = True
+                    elif (not is_primary) and not p_sig:
+                        p_sig = req.peer_handshake_signature.strip()
+                        updated_sig = True
+
+        conn.execute(
+            """
+            UPDATE device_relationships
+            SET pairing_session_id = ?,
+                handshake_created_at = ?,
+                primary_handshake_sig = ?,
+                secondary_handshake_sig = ?
+            WHERE relationship_id = ?
+            """,
+            (effective_session_id, effective_ts, p_sig, s_sig, req.relationship_id),
+        )
+        response_payload = _build_handshake_response(conn, req.relationship_id, current)
+
+    if updated_sig and sender_role:
+        await ws_hub.broadcast_handshake_updated(req.relationship_id, sender_role=sender_role)
+    return response_payload
+
+
+@app.get("/v1/relationships/handshake")
+async def get_relationship_handshake(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/relationships/handshake", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    current = now_ms()
+    with db_tx() as conn:
+        rel = conn.execute(
+            "SELECT primary_device_id, secondary_device_id, status FROM device_relationships WHERE relationship_id = ?",
+            (rel_id,),
+        ).fetchone()
+        if not rel:
+            raise RelayError(404, "INVALID_DESTINATION", "Relationship not found")
+        if rel["status"] != "ACTIVE":
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+        if device["device_id"] not in (rel["primary_device_id"], rel["secondary_device_id"]):
+            raise RelayError(403, "UNAUTHORIZED_DEVICE", "Device is not part of this relationship")
+        return _build_handshake_response(conn, rel_id, current)
+
+
+@app.post("/v1/relationships/restore")
+async def restore_relationship(request: Request):
+    caller_ip = request.headers.get("x-forwarded-for") or (request.client.host if request.client else "local")
+    if not rate_limiter.allow(f"pair:{caller_ip}"):
+        raise RelayError(429, "RATE_LIMITED", "Too many restore attempts", 60)
+
+    raw = await request.body()
+    req = RelationshipRestoreRequest.model_validate_json(raw)
+    if req.protocol_version != PROTOCOL_VERSION:
+        raise RelayError(426, "UNSUPPORTED_PROTOCOL", "Unsupported protocol version")
+
+    rel_id = req.relationship_id.strip()
+    if not rel_id or len(rel_id) > 128:
+        raise RelayError(400, "INVALID_PAYLOAD", "Invalid relationship_id")
+    token_hash = req.caller_auth_token_sha256.strip().lower()
+    if len(token_hash) != 64 or any(c not in "0123456789abcdef" for c in token_hash):
+        raise RelayError(400, "INVALID_PAYLOAD", "Invalid caller_auth_token_sha256")
+    if req.primary_device_id == req.secondary_device_id:
+        raise RelayError(400, "INVALID_PAYLOAD", "Primary and secondary devices must differ")
+    if req.caller_device_id not in (req.primary_device_id, req.secondary_device_id):
+        raise RelayError(403, "UNAUTHORIZED_DEVICE", "Caller device is not in handshake")
+
+    caller_pub_key = (
+        req.primary_identity_public_key
+        if req.caller_device_id == req.primary_device_id
+        else req.secondary_identity_public_key
+    )
+    auth_dev = authenticate_headers(
+        dict(request.headers),
+        "POST",
+        "/v1/relationships/restore",
+        raw,
+        require_token=False,
+        inline_pubkey=caller_pub_key,
+    )
+    if auth_dev["device_id"] != req.caller_device_id:
+        raise RelayError(403, "UNAUTHORIZED_DEVICE", "Signed device header mismatch")
+
+    derived_primary = derive_device_id_from_pubkey(req.primary_identity_public_key)
+    derived_secondary = derive_device_id_from_pubkey(req.secondary_identity_public_key)
+    if derived_primary != req.primary_device_id or derived_secondary != req.secondary_device_id:
+        raise RelayError(403, "UNAUTHORIZED_DEVICE", "Device ID does not match public key fingerprint")
+
+    canonical = canonical_handshake_bytes(
+        rel_id,
+        req.primary_device_id,
+        req.primary_identity_public_key,
+        req.secondary_device_id,
+        req.secondary_identity_public_key,
+        req.handshake_created_at,
+    )
+    if not verify_ecdsa_signature(
+        req.primary_identity_public_key, canonical, req.primary_handshake_signature.strip()
+    ) or not verify_ecdsa_signature(
+        req.secondary_identity_public_key, canonical, req.secondary_handshake_signature.strip()
+    ):
+        raise RelayError(403, "UNAUTHORIZED_DEVICE", "Invalid dual-signed session handshake")
+
+    current = now_ms()
+    cred_expires_at = current + CREDENTIAL_TTL_MS
+    primary_name = (req.primary_device_name.strip() or "Primary Device")[:48]
+    secondary_name = (req.secondary_device_name.strip() or "Secondary Device")[:48]
+    effective_epoch = max(1, int(req.key_epoch))
+
+    with db_tx() as conn:
+        rev_row = conn.execute(
+            "SELECT 1 FROM device_revocations WHERE relationship_id = ? LIMIT 1",
+            (rel_id,),
+        ).fetchone()
+        if rev_row:
+            raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+
+        rel_row = conn.execute(
+            """
+            SELECT primary_device_id, secondary_device_id, status
+            FROM device_relationships
+            WHERE relationship_id = ?
+            """,
+            (rel_id,),
+        ).fetchone()
+        if rel_row:
+            if rel_row["status"] != "ACTIVE":
+                raise RelayError(403, "REVOKED_PAIRING", "Relationship revoked")
+            if (
+                rel_row["primary_device_id"] != req.primary_device_id
+                or rel_row["secondary_device_id"] != req.secondary_device_id
+            ):
+                raise RelayError(403, "UNAUTHORIZED_DEVICE", "Relationship device mismatch")
+
+        cred_row = conn.execute(
+            "SELECT credential_id, device_id, revoked_at FROM device_credentials WHERE token_hash_sha256 = ?",
+            (token_hash,),
+        ).fetchone()
+        if cred_row:
+            if cred_row["revoked_at"] is not None:
+                raise RelayError(403, "REVOKED_PAIRING", "Device credential revoked")
+            if cred_row["device_id"] != req.caller_device_id:
+                raise RelayError(403, "UNAUTHORIZED_DEVICE", "Credential belongs to another device")
+
+        conn.execute(
+            """
+            INSERT INTO devices (device_id, device_name, role, identity_public_key, created_at, revoked_at)
+            VALUES (?, ?, 'PRIMARY', ?, ?, NULL)
+            ON CONFLICT(device_id) DO UPDATE SET
+                device_name=excluded.device_name,
+                role='PRIMARY',
+                identity_public_key=excluded.identity_public_key,
+                revoked_at=NULL
+            """,
+            (req.primary_device_id, primary_name, req.primary_identity_public_key.strip(), req.handshake_created_at or current),
+        )
+        conn.execute(
+            """
+            INSERT INTO devices (device_id, device_name, role, identity_public_key, created_at, revoked_at)
+            VALUES (?, ?, 'SECONDARY', ?, ?, NULL)
+            ON CONFLICT(device_id) DO UPDATE SET
+                device_name=excluded.device_name,
+                role='SECONDARY',
+                identity_public_key=excluded.identity_public_key,
+                revoked_at=NULL
+            """,
+            (req.secondary_device_id, secondary_name, req.secondary_identity_public_key.strip(), req.handshake_created_at or current),
+        )
+
+        was_restored = rel_row is None
+        if was_restored:
+            conn.execute(
+                """
+                INSERT INTO device_relationships (
+                    relationship_id, primary_device_id, secondary_device_id, key_epoch, status, created_at,
+                    pairing_session_id, handshake_created_at, primary_handshake_sig, secondary_handshake_sig
+                ) VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?)
+                """,
+                (
+                    rel_id,
+                    req.primary_device_id,
+                    req.secondary_device_id,
+                    effective_epoch,
+                    req.handshake_created_at or current,
+                    req.pairing_session_id[:64],
+                    req.handshake_created_at,
+                    req.primary_handshake_signature.strip(),
+                    req.secondary_handshake_signature.strip(),
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE device_relationships
+                SET key_epoch = MAX(key_epoch, ?),
+                    pairing_session_id = CASE WHEN COALESCE(pairing_session_id, '') = '' THEN ? ELSE pairing_session_id END,
+                    handshake_created_at = COALESCE(handshake_created_at, ?),
+                    primary_handshake_sig = COALESCE(primary_handshake_sig, ?),
+                    secondary_handshake_sig = COALESCE(secondary_handshake_sig, ?)
+                WHERE relationship_id = ?
+                """,
+                (
+                    effective_epoch,
+                    req.pairing_session_id[:64],
+                    req.handshake_created_at,
+                    req.primary_handshake_signature.strip(),
+                    req.secondary_handshake_signature.strip(),
+                    rel_id,
+                ),
+            )
+
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_metadata (relationship_id, highest_accepted_sequence, expired_sequence_floor) VALUES (?, 0, 0)",
+            (rel_id,),
+        )
+        sync_row = conn.execute(
+            "SELECT highest_accepted_sequence FROM sync_metadata WHERE relationship_id = ?",
+            (rel_id,),
+        ).fetchone()
+        highest_seq = int(sync_row["highest_accepted_sequence"]) if sync_row else 0
+
+        if cred_row is None:
+            conn.execute(
+                """
+                INSERT INTO device_credentials (credential_id, device_id, relationship_id, token_hash_sha256, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (str(uuid.uuid4()), req.caller_device_id, rel_id, token_hash, cred_expires_at, current),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE device_credentials
+                SET relationship_id = ?, expires_at = ?
+                WHERE token_hash_sha256 = ?
+                """,
+                (rel_id, cred_expires_at, token_hash),
+            )
+
+    peer_id = (
+        req.secondary_device_id
+        if req.caller_device_id == req.primary_device_id
+        else req.primary_device_id
+    )
+    peer_online = ws_hub.is_device_online(rel_id, peer_id)
+    caller_role = "PRIMARY" if req.caller_device_id == req.primary_device_id else "SECONDARY"
+
+    if was_restored:
+        restore_log = record_traffic_event(
+            direction="PAIRING",
+            method_or_type="POST /v1/relationships/restore",
+            status="ACTIVE",
+            summary=f"Restored wiped session {primary_name[:20]} <-> {secondary_name[:20]}",
+            device_id=req.caller_device_id,
+            device_name=primary_name if caller_role == "PRIMARY" else secondary_name,
+            device_role=caller_role,
+            relationship_id=rel_id,
+            ts=current,
+        )
+        await monitor_hub.broadcast({"type": "TRAFFIC", "log": restore_log, "timestamp": current})
+    await monitor_hub.broadcast({"type": "DEVICE_UPDATE", "timestamp": current})
+
+    return {
+        "relationship_id": rel_id,
+        "status": "ACTIVE",
+        "restored": was_restored,
+        "peer_online": peer_online,
+        "highest_server_sequence": highest_seq,
         "server_time": current,
     }
 
@@ -5096,10 +5598,11 @@ async def discovery_pair_accept(request: Request):
         conn.execute(
             """
             INSERT INTO device_relationships (
-                relationship_id, primary_device_id, secondary_device_id, key_epoch, status, created_at
-            ) VALUES (?, ?, ?, 1, 'ACTIVE', ?)
+                relationship_id, primary_device_id, secondary_device_id, key_epoch, status, created_at,
+                pairing_session_id, handshake_created_at
+            ) VALUES (?, ?, ?, 1, 'ACTIVE', ?, ?, ?)
             """,
-            (relationship_id, assigned_primary, assigned_secondary, current),
+            (relationship_id, assigned_primary, assigned_secondary, current, row["pairing_session_id"], current),
         )
         conn.execute(
             "INSERT INTO sync_metadata (relationship_id, highest_accepted_sequence, expired_sequence_floor) VALUES (?, 0, 0)",
@@ -5171,6 +5674,7 @@ async def discovery_pair_accept(request: Request):
             "identity_signature_b": req.identity_signature_b,
             "auth_token": initiator_token,
             "key_epoch": 1,
+            "created_at": current,
             "timestamp": current,
         },
     )
@@ -5197,6 +5701,7 @@ async def discovery_pair_accept(request: Request):
         "peer_identity_public_key": row["initiator_identity_public_key"],
         "auth_token": acceptor_token,
         "key_epoch": 1,
+        "created_at": current,
     }
 
 
@@ -5261,6 +5766,14 @@ async def discovery_pair_status(request_id: str, request: Request):
 
         initiator_is_primary = row["initiator_device_id"] == row["assigned_primary_device_id"]
         assigned_role = "PRIMARY" if initiator_is_primary else "SECONDARY"
+        rel_created_at: int | None = None
+        if row["relationship_id"]:
+            rel_row = conn.execute(
+                "SELECT COALESCE(handshake_created_at, created_at) AS ts FROM device_relationships WHERE relationship_id = ?",
+                (row["relationship_id"],),
+            ).fetchone()
+            if rel_row:
+                rel_created_at = int(rel_row["ts"])
         return {
             "request_id": request_id,
             "status": row["status"],
@@ -5277,6 +5790,7 @@ async def discovery_pair_status(request_id: str, request: Request):
             "identity_signature_b": row["identity_signature_b"],
             "auth_token": row["initiator_token_once"] if row["status"] == "COMPLETED" else None,
             "key_epoch": 1,
+            "created_at": rel_created_at,
         }
 
 
