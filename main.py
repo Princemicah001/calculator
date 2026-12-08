@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import hashlib
 import hmac
 import json
@@ -24,21 +25,36 @@ import time
 import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
-from pathlib import Path 
+from pathlib import Path
 from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
 PROTOCOL_VERSION = 1
 MAX_ENCRYPTED_PAYLOAD_BYTES = 65_536
 MAX_MEDIA_CATALOG_BYTES = 6 * 1024 * 1024
 MAX_MEDIA_BLOB_BYTES = 50 * 1024 * 1024
-MEDIA_TTL_MS = 24 * 3_600_000
+MEDIA_TTL_MS = 12 * 3_600_000
+MAX_EVENT_TTL_MS = 24 * 3_600_000
+SECONDARY_BACKUP_TTL_MS = 24 * 3_600_000
+SECONDARY_MEDIA_TTL_MS = 24 * 3_600_000
+MONITOR_MEDIA_TTL_MS = 12 * 3_600_000
+FULFILLED_MEDIA_GRACE_MS = 5 * 60_000
+LOCATION_TTL_MS = 6 * 3_600_000
+SECONDARY_MAX_ARCHIVE_EVENTS = int(os.getenv("SECONDARY_MAX_ARCHIVE_EVENTS", "40"))
+SECONDARY_MAX_MEDIA_BLOBS = int(os.getenv("SECONDARY_MAX_MEDIA_BLOBS", "12"))
+MONITOR_MAX_MEDIA_BLOBS_PER_ROLE = int(os.getenv("MONITOR_MAX_MEDIA_BLOBS_PER_ROLE", "12"))
+REMOTE_MAX_READY_BLOBS = int(os.getenv("REMOTE_MAX_READY_BLOBS", "12"))
+MAX_DELIVERY_RECEIPTS_PER_REL = 200
+MAX_MONITOR_RECENT_EVENTS_PER_REL = 80
+MAX_MEDIA_DISK_BYTES = int(os.getenv("MAX_MEDIA_DISK_BYTES", str(96 * 1024 * 1024)))
+CLEANUP_INTERVAL_SECONDS = int(os.getenv("CLEANUP_INTERVAL_SECONDS", "45"))
+MAINTENANCE_WRITE_THRESHOLD = 20
 MAX_SYNC_BATCH_SIZE = 50
 PAIRING_TTL_MS = 300_000
 MAX_PAIRING_ATTEMPTS = 5
@@ -47,6 +63,15 @@ RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MINUTE", "120"))
 MAX_WS_PER_DEVICE = int(os.getenv("MAX_WS_PER_DEVICE", "2"))
 DB_PATH = os.getenv("PHONEBRIDGE_DB", "phonebridge_relay.db")
 MEDIA_DIR = Path(os.getenv("PHONEBRIDGE_MEDIA_DIR", "media_blobs"))
+
+maintenance_stats: dict[str, int] = {
+    "offloaded_events_total": 0,
+    "purged_records_total": 0,
+    "freed_disk_bytes_total": 0,
+    "last_cleanup_at": 0,
+    "cleanup_runs": 0,
+    "writes_since_maintenance": 0,
+}
 
 
 def now_ms() -> int:
@@ -74,12 +99,29 @@ def verify_ecdsa_signature(pub_key_b64: str, canonical: bytes, signature_b64: st
 # SQLite Durable Persistence (WAL Mode)
 # ---------------------------------------------------------------------------
 
+def _apply_sqlite_pragmas(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA cache_size=-2000")
+    conn.execute("PRAGMA temp_store=FILE")
+    conn.execute("PRAGMA mmap_size=0")
+    conn.execute("PRAGMA wal_autocheckpoint=100")
+    conn.execute("PRAGMA journal_size_limit=2097152")
+
+
 def init_db() -> None:
     conn = sqlite3.connect(DB_PATH, timeout=15.0, isolation_level=None)
     try:
+        auto_vac_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+        if auto_vac_row and int(auto_vac_row[0]) == 0:
+            db_file = Path(DB_PATH)
+            if not db_file.exists() or db_file.stat().st_size < 50 * 1024 * 1024:
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                conn.execute("VACUUM")
+        _apply_sqlite_pragmas(conn)
         conn.executescript(
             """
             PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
             PRAGMA foreign_keys=ON;
 
             CREATE TABLE IF NOT EXISTS devices (
@@ -398,6 +440,62 @@ def init_db() -> None:
                 expires_at INTEGER NOT NULL,
                 PRIMARY KEY (relationship_id, device_role, media_id)
             );
+
+            CREATE TABLE IF NOT EXISTS monitor_recent_events (
+                event_id TEXT NOT NULL,
+                relationship_id TEXT NOT NULL REFERENCES device_relationships(relationship_id),
+                source_device_id TEXT NOT NULL,
+                destination_device_id TEXT NOT NULL,
+                sequence_number INTEGER NOT NULL,
+                payload_type TEXT NOT NULL,
+                ciphertext_hash TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                accepted_at INTEGER NOT NULL,
+                recipient_received_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'DEVICE_RECEIVED',
+                monitor_title TEXT,
+                monitor_body TEXT,
+                monitor_source_package TEXT,
+                monitor_source_app_name TEXT,
+                monitor_source_category TEXT,
+                monitor_captured_at INTEGER,
+                monitor_calendar_start_at INTEGER,
+                monitor_calendar_end_at INTEGER,
+                monitor_calendar_location TEXT,
+                monitor_priority INTEGER,
+                monitor_call_number TEXT,
+                monitor_call_contact_name TEXT,
+                monitor_call_type TEXT,
+                monitor_call_duration_seconds INTEGER,
+                monitor_extra_json TEXT,
+                PRIMARY KEY (relationship_id, event_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_monitor_recent_rel_acc
+                ON monitor_recent_events(relationship_id, accepted_at DESC);
+
+            CREATE TABLE IF NOT EXISTS device_locations (
+                relationship_id TEXT NOT NULL REFERENCES device_relationships(relationship_id),
+                device_id TEXT NOT NULL,
+                device_role TEXT NOT NULL CHECK (device_role IN ('PRIMARY', 'SECONDARY')),
+                ciphertext TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                authentication_tag TEXT NOT NULL,
+                ciphertext_hash TEXT NOT NULL,
+                key_epoch INTEGER NOT NULL DEFAULT 1,
+                latitude REAL,
+                longitude REAL,
+                accuracy_meters REAL,
+                speed_mps REAL,
+                bearing_deg REAL,
+                altitude_meters REAL,
+                provider TEXT,
+                captured_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (relationship_id, device_id)
+            );
             """
         )
         monitor_cols = [
@@ -469,7 +567,7 @@ def db_tx():
     conn = sqlite3.connect(DB_PATH, timeout=15.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA foreign_keys=ON")
+        _apply_sqlite_pragmas(conn)
         conn.execute("BEGIN IMMEDIATE")
         yield conn
         if conn.in_transaction:
@@ -526,12 +624,36 @@ class EventEnvelope(BaseModel):
     key_epoch: int = 1
     created_at: int
     expires_at: int
-    payload_type: Literal["NOTIFICATION", "CALENDAR_EVENT", "HEARTBEAT_TEST", "CALL_LOG", "REPLY_COMMAND"]
+    payload_type: Literal["NOTIFICATION", "CALENDAR_EVENT", "HEARTBEAT_TEST", "CALL_LOG", "REPLY_COMMAND", "LOCATION"]
     ciphertext: str
     nonce: str
     authentication_tag: str
     ciphertext_hash: str
     monitor_payload: MonitorPayload | None = None
+
+
+class MonitorLocationPayload(BaseModel):
+    latitude: float = Field(ge=-90.0, le=90.0)
+    longitude: float = Field(ge=-180.0, le=180.0)
+    accuracy_meters: float = Field(default=0.0, ge=0.0)
+    speed_mps: float = Field(default=0.0, ge=0.0)
+    bearing_deg: float = Field(default=0.0, ge=0.0, le=360.0)
+    altitude_meters: float = 0.0
+    provider: str = Field(default="", max_length=32)
+
+
+class DeviceLocationRequest(BaseModel):
+    relationship_id: str
+    device_id: str
+    device_role: Literal["PRIMARY", "SECONDARY"]
+    key_epoch: int = Field(default=1, ge=1)
+    ciphertext: str
+    nonce: str
+    authentication_tag: str
+    ciphertext_hash: str
+    captured_at: int
+    expires_at: int
+    monitor_location: MonitorLocationPayload | None = None
 
 
 class ReplyStatusUpdateRequest(BaseModel):
@@ -691,6 +813,18 @@ class SlidingRateLimiter:
             return False
         q.append(now)
         return True
+
+    def prune(self, max_age_sec: float = 120.0) -> int:
+        now = time.monotonic()
+        removed = 0
+        for key in list(self.buckets.keys()):
+            q = self.buckets[key]
+            while q and now - q[0] >= max_age_sec:
+                q.popleft()
+            if not q:
+                self.buckets.pop(key, None)
+                removed += 1
+        return removed
 
 
 class WebSocketHub:
@@ -872,6 +1006,44 @@ class WebSocketHub:
             if role == target_role:
                 await self._safe_send(relationship_id, ws, frame)
 
+    async def push_location_to_peer(
+        self,
+        relationship_id: str,
+        sender_role: str,
+        location_dto: dict[str, Any],
+    ) -> None:
+        target_role = "SECONDARY" if sender_role == "PRIMARY" else "PRIMARY"
+        frame = json.dumps(
+            {
+                "type": "LOCATION_UPDATE",
+                "relationship_id": relationship_id,
+                "location": location_dto,
+                "timestamp": now_ms(),
+            }
+        )
+        for _, role, ws in list(self.rooms.get(relationship_id, [])):
+            if role == target_role:
+                await self._safe_send(relationship_id, ws, frame)
+
+    async def push_location_watch_to_peer(
+        self,
+        relationship_id: str,
+        sender_role: str,
+        frame_type: str,
+    ) -> None:
+        target_role = "SECONDARY" if sender_role == "PRIMARY" else "PRIMARY"
+        frame = json.dumps(
+            {
+                "type": frame_type,
+                "relationship_id": relationship_id,
+                "peer_role": sender_role,
+                "timestamp": now_ms(),
+            }
+        )
+        for _, role, ws in list(self.rooms.get(relationship_id, [])):
+            if role == target_role:
+                await self._safe_send(relationship_id, ws, frame)
+
     async def close_relationship(self, relationship_id: str) -> None:
         for _, _, ws in self.rooms.pop(relationship_id, []):
             self.last_seen.pop(ws, None)
@@ -1026,7 +1198,7 @@ def _format_incoming_pair_request(
 
 MONITOR_SESSION_TTL_MS = 12 * 3_600_000
 MONITOR_WS_TICKET_TTL_MS = 30_000
-MAX_TRAFFIC_LOG_ROWS = 500
+MAX_TRAFFIC_LOG_ROWS = 250
 
 
 class MonitorAuthManager:
@@ -1326,8 +1498,238 @@ def authenticate_headers(
     return result
 
 
+def _unlink_blob(path_str: str | None) -> int:
+    if not path_str:
+        return 0
+    try:
+        p = Path(path_str)
+        if p.exists() and p.is_file():
+            size = p.stat().st_size
+            p.unlink(missing_ok=True)
+            maintenance_stats["freed_disk_bytes_total"] += size
+            return size
+    except Exception:
+        pass
+    return 0
+
+
+def _prune_secondary_archive_conn(conn: sqlite3.Connection, relationship_id: str, keep: int = SECONDARY_MAX_ARCHIVE_EVENTS) -> int:
+    cur = conn.execute(
+        """
+        DELETE FROM secondary_shared_events
+        WHERE relationship_id = ?
+          AND event_id NOT IN (
+              SELECT event_id FROM secondary_shared_events
+              WHERE relationship_id = ?
+              ORDER BY accepted_at DESC, sequence_number DESC
+              LIMIT ?
+          )
+        """,
+        (relationship_id, relationship_id, max(1, keep)),
+    )
+    return cur.rowcount
+
+
+def _prune_secondary_media_conn(conn: sqlite3.Connection, relationship_id: str, keep: int = SECONDARY_MAX_MEDIA_BLOBS) -> int:
+    evict = conn.execute(
+        """
+        SELECT media_id, blob_path FROM secondary_media_blobs
+        WHERE relationship_id = ?
+          AND media_id NOT IN (
+              SELECT media_id FROM secondary_media_blobs
+              WHERE relationship_id = ?
+              ORDER BY updated_at DESC
+              LIMIT ?
+          )
+        """,
+        (relationship_id, relationship_id, max(1, keep)),
+    ).fetchall()
+    if not evict:
+        return 0
+    for row in evict:
+        conn.execute(
+            "DELETE FROM secondary_media_blobs WHERE relationship_id = ? AND media_id = ?",
+            (relationship_id, row["media_id"]),
+        )
+        _unlink_blob(row["blob_path"])
+    return len(evict)
+
+
+def _prune_monitor_media_conn(
+    conn: sqlite3.Connection,
+    relationship_id: str,
+    device_role: str,
+    keep: int = MONITOR_MAX_MEDIA_BLOBS_PER_ROLE,
+) -> int:
+    evict = conn.execute(
+        """
+        SELECT media_id, blob_path FROM monitor_media_blobs
+        WHERE relationship_id = ? AND device_role = ?
+          AND media_id NOT IN (
+              SELECT media_id FROM monitor_media_blobs
+              WHERE relationship_id = ? AND device_role = ?
+              ORDER BY updated_at DESC
+              LIMIT ?
+          )
+        """,
+        (relationship_id, device_role, relationship_id, device_role, max(1, keep)),
+    ).fetchall()
+    if not evict:
+        return 0
+    for row in evict:
+        conn.execute(
+            "DELETE FROM monitor_media_blobs WHERE relationship_id = ? AND device_role = ? AND media_id = ?",
+            (relationship_id, device_role, row["media_id"]),
+        )
+        _unlink_blob(row["blob_path"])
+    return len(evict)
+
+
+def _prune_remote_ready_media_conn(conn: sqlite3.Connection, relationship_id: str, keep: int = REMOTE_MAX_READY_BLOBS) -> int:
+    evict = conn.execute(
+        """
+        SELECT media_id, blob_path FROM remote_media_requests
+        WHERE relationship_id = ? AND status = 'READY' AND blob_path IS NOT NULL
+          AND media_id NOT IN (
+              SELECT media_id FROM remote_media_requests
+              WHERE relationship_id = ? AND status = 'READY' AND blob_path IS NOT NULL
+              ORDER BY updated_at DESC
+              LIMIT ?
+          )
+        """,
+        (relationship_id, relationship_id, max(1, keep)),
+    ).fetchall()
+    if not evict:
+        return 0
+    for row in evict:
+        conn.execute(
+            "DELETE FROM remote_media_requests WHERE relationship_id = ? AND media_id = ?",
+            (relationship_id, row["media_id"]),
+        )
+        _unlink_blob(row["blob_path"])
+    return len(evict)
+
+
+def _enforce_media_disk_budget_conn(conn: sqlite3.Connection, max_bytes: int = MAX_MEDIA_DISK_BYTES) -> int:
+    deleted = 0
+    referenced: set[str] = set()
+    candidates: list[tuple[int, str, str, str, str | None, str]] = []
+
+    for row in conn.execute(
+        "SELECT relationship_id, media_id, updated_at, byte_size, blob_path FROM remote_media_requests WHERE blob_path IS NOT NULL"
+    ).fetchall():
+        bp = row["blob_path"]
+        if bp:
+            try:
+                referenced.add(str(Path(bp).resolve()))
+            except Exception:
+                referenced.add(bp)
+            candidates.append((int(row["updated_at"] or 0), "remote", row["relationship_id"], row["media_id"], None, bp))
+
+    for row in conn.execute(
+        "SELECT relationship_id, media_id, updated_at, byte_size, blob_path FROM secondary_media_blobs"
+    ).fetchall():
+        bp = row["blob_path"]
+        if bp:
+            try:
+                referenced.add(str(Path(bp).resolve()))
+            except Exception:
+                referenced.add(bp)
+            candidates.append((int(row["updated_at"] or 0), "secondary", row["relationship_id"], row["media_id"], None, bp))
+
+    for row in conn.execute(
+        "SELECT relationship_id, device_role, media_id, updated_at, byte_size, blob_path FROM monitor_media_blobs"
+    ).fetchall():
+        bp = row["blob_path"]
+        if bp:
+            try:
+                referenced.add(str(Path(bp).resolve()))
+            except Exception:
+                referenced.add(bp)
+            candidates.append((int(row["updated_at"] or 0), "monitor", row["relationship_id"], row["media_id"], row["device_role"], bp))
+
+    if MEDIA_DIR.exists():
+        for entry in MEDIA_DIR.iterdir():
+            if not entry.is_file():
+                continue
+            try:
+                resolved = str(entry.resolve())
+            except Exception:
+                resolved = str(entry)
+            if resolved not in referenced:
+                _unlink_blob(str(entry))
+                deleted += 1
+
+    total_disk = 0
+    if MEDIA_DIR.exists():
+        for entry in MEDIA_DIR.iterdir():
+            if entry.is_file():
+                try:
+                    total_disk += entry.stat().st_size
+                except OSError:
+                    pass
+
+    if total_disk <= max_bytes:
+        return deleted
+
+    target_bytes = int(max_bytes * 0.85)
+    candidates.sort(key=lambda c: c[0])
+    for _, kind, rel_id, mid, role, bp in candidates:
+        if total_disk <= target_bytes:
+            break
+        freed = _unlink_blob(bp)
+        total_disk = max(0, total_disk - freed)
+        if kind == "remote":
+            conn.execute("DELETE FROM remote_media_requests WHERE relationship_id = ? AND media_id = ?", (rel_id, mid))
+        elif kind == "secondary":
+            conn.execute("DELETE FROM secondary_media_blobs WHERE relationship_id = ? AND media_id = ?", (rel_id, mid))
+        else:
+            conn.execute(
+                "DELETE FROM monitor_media_blobs WHERE relationship_id = ? AND device_role = ? AND media_id = ?",
+                (rel_id, role, mid),
+            )
+        deleted += 1
+
+    return deleted
+
+
+def _compute_storage_stats() -> tuple[int, int]:
+    db_bytes = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{DB_PATH}{suffix}")
+        if p.exists():
+            try:
+                db_bytes += p.stat().st_size
+            except OSError:
+                pass
+    media_bytes = 0
+    if MEDIA_DIR.exists():
+        for entry in MEDIA_DIR.iterdir():
+            if entry.is_file():
+                try:
+                    media_bytes += entry.stat().st_size
+                except OSError:
+                    pass
+    return db_bytes, media_bytes
+
+
+def _maybe_schedule_maintenance() -> None:
+    maintenance_stats["writes_since_maintenance"] += 1
+    if maintenance_stats["writes_since_maintenance"] >= MAINTENANCE_WRITE_THRESHOLD:
+        maintenance_stats["writes_since_maintenance"] = 0
+        try:
+            purge_expired_records()
+        except Exception:
+            pass
+
+
 def purge_expired_records() -> int:
     current = now_ms()
+    stale_device_cutoff = current - 86_400_000
+    stale_cred_cutoff = current - (7 * 86_400_000)
+    receipt_cutoff = current - (7 * 86_400_000)
+    total_purged = 0
+
     with db_tx() as conn:
         conn.execute(
             """
@@ -1340,36 +1742,108 @@ def purge_expired_records() -> int:
             """,
             (current,),
         )
+        # Offload any stale DEVICE_RECEIVED rows if any remained from earlier versions.
+        cur_off = conn.execute(
+            "DELETE FROM encrypted_events WHERE status = 'DEVICE_RECEIVED'"
+        )
+        total_purged += cur_off.rowcount
         cur = conn.execute("DELETE FROM encrypted_events WHERE expires_at <= ?", (current,))
-        conn.execute("DELETE FROM secondary_shared_events WHERE expires_at <= ?", (current,))
-        conn.execute("DELETE FROM reply_commands WHERE expires_at <= ?", (current,))
+        total_purged += cur.rowcount
+        total_purged += conn.execute("DELETE FROM secondary_shared_events WHERE expires_at <= ?", (current,)).rowcount
+        total_purged += conn.execute("DELETE FROM reply_commands WHERE expires_at <= ?", (current,)).rowcount
+        total_purged += conn.execute("DELETE FROM monitor_recent_events WHERE expires_at <= ?", (current,)).rowcount
+        total_purged += conn.execute("DELETE FROM device_locations WHERE expires_at <= ?", (current,)).rowcount
+
         expired_blobs = conn.execute(
             "SELECT blob_path FROM remote_media_requests WHERE expires_at <= ? AND blob_path IS NOT NULL",
             (current,),
         ).fetchall()
-        conn.execute("DELETE FROM remote_media_requests WHERE expires_at <= ?", (current,))
+        total_purged += conn.execute("DELETE FROM remote_media_requests WHERE expires_at <= ?", (current,)).rowcount
         expired_sec_blobs = conn.execute(
             "SELECT blob_path FROM secondary_media_blobs WHERE expires_at <= ? AND blob_path IS NOT NULL",
             (current,),
         ).fetchall()
-        conn.execute("DELETE FROM secondary_media_blobs WHERE expires_at <= ?", (current,))
-        conn.execute("DELETE FROM secondary_media_requests WHERE expires_at <= ?", (current,))
+        total_purged += conn.execute("DELETE FROM secondary_media_blobs WHERE expires_at <= ?", (current,)).rowcount
+        total_purged += conn.execute("DELETE FROM secondary_media_requests WHERE expires_at <= ?", (current,)).rowcount
         expired_mon_blobs = conn.execute(
             "SELECT blob_path FROM monitor_media_blobs WHERE expires_at <= ? AND blob_path IS NOT NULL",
             (current,),
         ).fetchall()
-        conn.execute("DELETE FROM monitor_media_blobs WHERE expires_at <= ?", (current,))
-        conn.execute("DELETE FROM pairing_sessions WHERE expires_at <= ?", (current,))
-        conn.execute("DELETE FROM discovery_pair_requests WHERE expires_at <= ?", (current,))
-        conn.execute("DELETE FROM auth_nonces WHERE expires_at <= ?", (current,))
+        total_purged += conn.execute("DELETE FROM monitor_media_blobs WHERE expires_at <= ?", (current,)).rowcount
+
+        total_purged += conn.execute("DELETE FROM pairing_sessions WHERE expires_at <= ? OR completed = 1", (current,)).rowcount
+        total_purged += conn.execute(
+            "DELETE FROM discovery_pair_requests WHERE expires_at <= ? OR (status != 'PENDING' AND created_at < ?)",
+            (current, current - 300_000),
+        ).rowcount
+        total_purged += conn.execute("DELETE FROM auth_nonces WHERE expires_at <= ?", (current,)).rowcount
+        total_purged += conn.execute(
+            "DELETE FROM discovered_devices WHERE online = 0 AND last_seen_at < ?",
+            (stale_device_cutoff,),
+        ).rowcount
+        total_purged += conn.execute(
+            "DELETE FROM device_credentials WHERE (expires_at <= ? OR revoked_at IS NOT NULL) AND created_at < ?",
+            (stale_cred_cutoff, stale_cred_cutoff),
+        ).rowcount
+        total_purged += conn.execute("DELETE FROM delivery_receipts WHERE recorded_at < ?", (receipt_cutoff,)).rowcount
+
+        for rel_row in conn.execute("SELECT relationship_id FROM device_relationships WHERE status = 'ACTIVE'").fetchall():
+            rid = rel_row["relationship_id"]
+            total_purged += _prune_secondary_archive_conn(conn, rid, SECONDARY_MAX_ARCHIVE_EVENTS)
+            total_purged += _prune_secondary_media_conn(conn, rid, SECONDARY_MAX_MEDIA_BLOBS)
+            total_purged += _prune_monitor_media_conn(conn, rid, "PRIMARY", MONITOR_MAX_MEDIA_BLOBS_PER_ROLE)
+            total_purged += _prune_monitor_media_conn(conn, rid, "SECONDARY", MONITOR_MAX_MEDIA_BLOBS_PER_ROLE)
+            total_purged += _prune_remote_ready_media_conn(conn, rid, REMOTE_MAX_READY_BLOBS)
+            total_purged += conn.execute(
+                """
+                DELETE FROM monitor_recent_events
+                WHERE relationship_id = ?
+                  AND event_id NOT IN (
+                      SELECT event_id FROM monitor_recent_events
+                      WHERE relationship_id = ?
+                      ORDER BY accepted_at DESC, sequence_number DESC
+                      LIMIT ?
+                  )
+                """,
+                (rid, rid, MAX_MONITOR_RECENT_EVENTS_PER_REL),
+            ).rowcount
+
+        total_purged += conn.execute(
+            """
+            DELETE FROM traffic_logs
+            WHERE id <= (
+                SELECT id FROM traffic_logs ORDER BY id DESC LIMIT 1 OFFSET ?
+            )
+            """,
+            (MAX_TRAFFIC_LOG_ROWS,),
+        ).rowcount
+
         for row in list(expired_blobs) + list(expired_sec_blobs) + list(expired_mon_blobs):
             bp = row["blob_path"] if isinstance(row, sqlite3.Row) else row[0]
-            if bp:
-                try:
-                    Path(bp).unlink(missing_ok=True)
-                except Exception:
-                    pass
-        return cur.rowcount
+            _unlink_blob(bp)
+
+        total_purged += _enforce_media_disk_budget_conn(conn)
+
+    rate_limiter.prune(120.0)
+    monitor_auth._prune(current)
+
+    if total_purged > 0 or maintenance_stats["cleanup_runs"] % 6 == 0:
+        try:
+            c = sqlite3.connect(DB_PATH, timeout=10.0, isolation_level=None)
+            try:
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                c.execute("PRAGMA incremental_vacuum(64)")
+            finally:
+                c.close()
+        except Exception:
+            pass
+        gc.collect()
+
+    maintenance_stats["purged_records_total"] += total_purged
+    maintenance_stats["last_cleanup_at"] = current
+    maintenance_stats["cleanup_runs"] += 1
+    maintenance_stats["writes_since_maintenance"] = 0
+    return total_purged
 
 
 # ---------------------------------------------------------------------------
@@ -1379,14 +1853,18 @@ def purge_expired_records() -> int:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    try:
+        purge_expired_records()
+    except Exception:
+        pass
 
     async def cleanup_loop():
         while True:
+            await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
             try:
                 purge_expired_records()
             except Exception:
                 pass
-            await asyncio.sleep(60)
 
     task = asyncio.create_task(cleanup_loop())
     try:
@@ -1432,12 +1910,17 @@ async def health():
             conn.execute("SELECT 1").fetchone()
     except Exception:
         db_ok = False
+    db_bytes, media_bytes = _compute_storage_stats()
     return JSONResponse(
         status_code=200 if db_ok else 503,
         content={
             "status": "OK" if db_ok else "DEGRADED",
             "protocol_version": PROTOCOL_VERSION,
             "database_ok": db_ok,
+            "storage_ok": media_bytes <= MAX_MEDIA_DISK_BYTES,
+            "db_size_bytes": db_bytes,
+            "media_disk_bytes": media_bytes,
+            "last_cleanup_at": maintenance_stats["last_cleanup_at"],
             "active_ws_connections": ws_hub.active_count(),
             "server_time": now_ms(),
         },
@@ -1450,12 +1933,23 @@ async def metrics():
         rels = conn.execute("SELECT COUNT(*) FROM device_relationships WHERE status = 'ACTIVE'").fetchone()[0]
         pending = conn.execute("SELECT COUNT(*) FROM encrypted_events WHERE status = 'SERVER_ACCEPTED'").fetchone()[0]
         secondary_shared = conn.execute("SELECT COUNT(*) FROM secondary_shared_events").fetchone()[0]
+        receipts_cached = conn.execute("SELECT COUNT(*) FROM delivery_receipts").fetchone()[0]
+        locations_active = conn.execute("SELECT COUNT(*) FROM device_locations WHERE expires_at > ?", (now_ms(),)).fetchone()[0]
+    db_bytes, media_bytes = _compute_storage_stats()
     return {
         "active_relationships": rels,
         "pending_encrypted_events": pending,
         "secondary_shared_events": secondary_shared,
+        "receipts_cached": receipts_cached,
+        "active_locations": locations_active,
         "active_ws_connections": ws_hub.active_count(),
-        "expired_events_purged": 0,
+        "offloaded_events_total": maintenance_stats["offloaded_events_total"],
+        "expired_events_purged": maintenance_stats["purged_records_total"],
+        "freed_disk_bytes_total": maintenance_stats["freed_disk_bytes_total"],
+        "db_size_bytes": db_bytes,
+        "media_disk_bytes": media_bytes,
+        "cleanup_runs": maintenance_stats["cleanup_runs"],
+        "last_cleanup_at": maintenance_stats["last_cleanup_at"],
         "rate_limit_rejections": rate_limiter.rejected_count,
     }
 
@@ -1821,6 +2315,21 @@ async def submit_event(request: Request):
                     "status": "SERVER_ACCEPTED",
                 }
 
+            already_acked = conn.execute(
+                "SELECT recorded_at, sequence_number FROM delivery_receipts WHERE relationship_id = ? AND event_id = ?",
+                (env.relationship_id, env.event_id),
+            ).fetchone()
+            if already_acked:
+                return {
+                    "event_id": env.event_id,
+                    "relationship_id": env.relationship_id,
+                    "sequence_number": already_acked["sequence_number"],
+                    "accepted_at": already_acked["recorded_at"],
+                    "duplicate": True,
+                    "status": "DEVICE_RECEIVED",
+                }
+
+            bounded_expires = min(env.expires_at, current + MAX_EVENT_TTL_MS)
             conn.execute(
                 """
                 INSERT INTO encrypted_events (
@@ -1849,7 +2358,7 @@ async def submit_event(request: Request):
                     env.authentication_tag,
                     env.ciphertext_hash,
                     env.created_at,
-                    env.expires_at,
+                    bounded_expires,
                     current,
                     mp_title,
                     mp_body,
@@ -1877,7 +2386,7 @@ async def submit_event(request: Request):
                 (env.sequence_number, env.relationship_id),
             )
         elif rel["secondary_device_id"] == device["device_id"]:
-            # Secondary data is archived strictly in the Python server and never forwarded to Primary.
+            # Secondary backup retains only the most recent bounded items for server recovery/monitor.
             existing = conn.execute(
                 "SELECT accepted_at, sequence_number FROM secondary_shared_events WHERE relationship_id = ? AND event_id = ?",
                 (env.relationship_id, env.event_id),
@@ -1892,6 +2401,7 @@ async def submit_event(request: Request):
                     "status": "SERVER_ACCEPTED",
                 }
 
+            sec_expires = min(env.expires_at, current + SECONDARY_BACKUP_TTL_MS)
             conn.execute(
                 """
                 INSERT INTO secondary_shared_events (
@@ -1919,7 +2429,7 @@ async def submit_event(request: Request):
                     env.authentication_tag,
                     env.ciphertext_hash,
                     env.created_at,
-                    env.expires_at,
+                    sec_expires,
                     current,
                     mp_title,
                     mp_body,
@@ -1938,8 +2448,11 @@ async def submit_event(request: Request):
                     mp_extra_json,
                 ),
             )
+            _prune_secondary_archive_conn(conn, env.relationship_id, SECONDARY_MAX_ARCHIVE_EVENTS)
         else:
             raise RelayError(403, "UNAUTHORIZED_DEVICE", "Device is not part of this relationship")
+
+    _maybe_schedule_maintenance()
 
     if is_primary_sender:
         wire_envelope = env.model_dump(exclude={"monitor_payload"})
@@ -2180,31 +2693,113 @@ def _record_acks(device_id: str, relationship_id: str, acks: list[AckItem]) -> l
 
         for ack in acks:
             row = conn.execute(
-                "SELECT sequence_number FROM encrypted_events WHERE relationship_id = ? AND event_id = ?",
+                """
+                SELECT sequence_number, source_device_id, destination_device_id, payload_type,
+                       ciphertext_hash, created_at, expires_at, accepted_at,
+                       monitor_title, monitor_body, monitor_source_package, monitor_source_app_name,
+                       monitor_source_category, monitor_captured_at, monitor_calendar_start_at,
+                       monitor_calendar_end_at, monitor_calendar_location, monitor_priority,
+                       monitor_call_number, monitor_call_contact_name, monitor_call_type,
+                       monitor_call_duration_seconds, monitor_extra_json
+                FROM encrypted_events
+                WHERE relationship_id = ? AND event_id = ?
+                """,
                 (relationship_id, ack.event_id),
             ).fetchone()
             if not row or row["sequence_number"] != ack.sequence_number:
                 continue
 
-            cur = conn.execute(
+            conn.execute(
                 """
-                UPDATE encrypted_events
-                SET status = 'DEVICE_RECEIVED',
-                    recipient_received_at = COALESCE(recipient_received_at, ?)
-                WHERE relationship_id = ? AND event_id = ?
+                INSERT OR IGNORE INTO delivery_receipts
+                    (receipt_id, relationship_id, event_id, sequence_number, ack_mac, received_at, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (ack.received_at, relationship_id, ack.event_id),
+                (str(uuid.uuid4()), relationship_id, ack.event_id, ack.sequence_number, ack.ack_mac, ack.received_at, current),
             )
-            if cur.rowcount == 1:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO delivery_receipts
-                        (receipt_id, relationship_id, event_id, sequence_number, ack_mac, received_at, recorded_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (str(uuid.uuid4()), relationship_id, ack.event_id, ack.sequence_number, ack.ack_mac, ack.received_at, current),
-                )
-                acked_ids.append(ack.event_id)
+
+            # Save bounded lightweight metadata summary for monitor live history (without ciphertext).
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO monitor_recent_events (
+                    event_id, relationship_id, source_device_id, destination_device_id,
+                    sequence_number, payload_type, ciphertext_hash,
+                    created_at, accepted_at, recipient_received_at, expires_at, status,
+                    monitor_title, monitor_body, monitor_source_package, monitor_source_app_name,
+                    monitor_source_category, monitor_captured_at, monitor_calendar_start_at,
+                    monitor_calendar_end_at, monitor_calendar_location, monitor_priority,
+                    monitor_call_number, monitor_call_contact_name, monitor_call_type,
+                    monitor_call_duration_seconds, monitor_extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DEVICE_RECEIVED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ack.event_id,
+                    relationship_id,
+                    row["source_device_id"],
+                    row["destination_device_id"],
+                    row["sequence_number"],
+                    row["payload_type"],
+                    row["ciphertext_hash"],
+                    row["created_at"],
+                    row["accepted_at"],
+                    ack.received_at,
+                    min(row["expires_at"], current + SECONDARY_BACKUP_TTL_MS),
+                    row["monitor_title"],
+                    row["monitor_body"][:512] if row["monitor_body"] else None,
+                    row["monitor_source_package"],
+                    row["monitor_source_app_name"],
+                    row["monitor_source_category"],
+                    row["monitor_captured_at"],
+                    row["monitor_calendar_start_at"],
+                    row["monitor_calendar_end_at"],
+                    row["monitor_calendar_location"],
+                    row["monitor_priority"],
+                    row["monitor_call_number"],
+                    row["monitor_call_contact_name"],
+                    row["monitor_call_type"],
+                    row["monitor_call_duration_seconds"],
+                    row["monitor_extra_json"],
+                ),
+            )
+
+            # Immediately offload Primary->Secondary ciphertext row once Secondary confirms receipt.
+            del_cur = conn.execute(
+                "DELETE FROM encrypted_events WHERE relationship_id = ? AND event_id = ?",
+                (relationship_id, ack.event_id),
+            )
+            if del_cur.rowcount >= 1:
+                maintenance_stats["offloaded_events_total"] += 1
+            acked_ids.append(ack.event_id)
+
+        if acked_ids:
+            conn.execute(
+                """
+                DELETE FROM delivery_receipts
+                WHERE relationship_id = ?
+                  AND receipt_id NOT IN (
+                      SELECT receipt_id FROM delivery_receipts
+                      WHERE relationship_id = ?
+                      ORDER BY sequence_number DESC, recorded_at DESC
+                      LIMIT ?
+                  )
+                """,
+                (relationship_id, relationship_id, MAX_DELIVERY_RECEIPTS_PER_REL),
+            )
+            conn.execute(
+                """
+                DELETE FROM monitor_recent_events
+                WHERE relationship_id = ?
+                  AND event_id NOT IN (
+                      SELECT event_id FROM monitor_recent_events
+                      WHERE relationship_id = ?
+                      ORDER BY accepted_at DESC, sequence_number DESC
+                      LIMIT ?
+                  )
+                """,
+                (relationship_id, relationship_id, MAX_MONITOR_RECENT_EVENTS_PER_REL),
+            )
+    if acked_ids:
+        _maybe_schedule_maintenance()
     return acked_ids
 
 
@@ -2877,6 +3472,45 @@ async def websocket_endpoint(websocket: WebSocket):
         except Exception:
             pass
 
+    # Push peer's latest non-expired location snapshot right on WS connect for instant minimap hydration.
+    try:
+        with db_tx() as conn:
+            loc_row = conn.execute(
+                """
+                SELECT relationship_id, device_id, device_role, key_epoch, ciphertext, nonce,
+                       authentication_tag, ciphertext_hash, captured_at, expires_at
+                FROM device_locations
+                WHERE relationship_id = ? AND device_id = ? AND expires_at > ?
+                """,
+                (rel_id, peer_id, now_ms()),
+            ).fetchone()
+        if loc_row:
+            await ws_hub._safe_send(
+                rel_id,
+                websocket,
+                json.dumps(
+                    {
+                        "type": "LOCATION_UPDATE",
+                        "relationship_id": rel_id,
+                        "location": {
+                            "relationship_id": loc_row["relationship_id"],
+                            "device_id": loc_row["device_id"],
+                            "device_role": loc_row["device_role"],
+                            "key_epoch": loc_row["key_epoch"],
+                            "ciphertext": loc_row["ciphertext"],
+                            "nonce": loc_row["nonce"],
+                            "authentication_tag": loc_row["authentication_tag"],
+                            "ciphertext_hash": loc_row["ciphertext_hash"],
+                            "captured_at": loc_row["captured_at"],
+                            "expires_at": loc_row["expires_at"],
+                        },
+                        "timestamp": now_ms(),
+                    }
+                ),
+            )
+    except Exception:
+        pass
+
     connect_log = record_traffic_event(
         direction="WS CONNECT",
         method_or_type="WS /v1/ws",
@@ -2915,6 +3549,8 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_text(json.dumps({"type": "PONG", "relationship_id": rel_id, "timestamp": now_ms()}))
             elif frame_type == "PONG":
                 continue
+            elif frame_type in ("LOCATION_WATCH_START", "LOCATION_WATCH_STOP"):
+                await ws_hub.push_location_watch_to_peer(rel_id, effective_role, frame_type)
             elif frame_type == "ACK" and effective_role == "SECONDARY":
                 ack_dict = frame.get("ack")
                 if ack_dict:
@@ -2982,6 +3618,160 @@ async def websocket_endpoint(websocket: WebSocket):
         )
         await monitor_hub.broadcast({"type": "TRAFFIC", "log": disconnect_log, "timestamp": now_ms()})
         await monitor_hub.broadcast({"type": "DEVICE_UPDATE", "timestamp": now_ms()})
+
+
+# ---------------------------------------------------------------------------
+# Realtime Location Sharing Endpoints (O(1) Row Per Device)
+# ---------------------------------------------------------------------------
+
+def _location_row_to_dto(row: sqlite3.Row, include_monitor: bool = False) -> dict[str, Any]:
+    dto: dict[str, Any] = {
+        "relationship_id": row["relationship_id"],
+        "device_id": row["device_id"],
+        "device_role": row["device_role"],
+        "key_epoch": row["key_epoch"],
+        "ciphertext": row["ciphertext"],
+        "nonce": row["nonce"],
+        "authentication_tag": row["authentication_tag"],
+        "ciphertext_hash": row["ciphertext_hash"],
+        "captured_at": row["captured_at"],
+        "expires_at": row["expires_at"],
+    }
+    if include_monitor and row["latitude"] is not None and row["longitude"] is not None:
+        dto["monitor_location"] = {
+            "latitude": row["latitude"],
+            "longitude": row["longitude"],
+            "accuracy_meters": row["accuracy_meters"] or 0.0,
+            "speed_mps": row["speed_mps"] or 0.0,
+            "bearing_deg": row["bearing_deg"] or 0.0,
+            "altitude_meters": row["altitude_meters"] or 0.0,
+            "provider": row["provider"] or "",
+        }
+    return dto
+
+
+@app.post("/v1/location")
+async def publish_device_location(request: Request):
+    raw = await request.body()
+    device = authenticate_headers(dict(request.headers), "POST", "/v1/location", raw)
+    if not rate_limiter.allow(f"loc:{device['device_id']}"):
+        raise RelayError(429, "RATE_LIMITED", "Location update rate limit exceeded", 5)
+
+    req = DeviceLocationRequest.model_validate_json(raw)
+    if len(req.ciphertext.encode("utf-8")) > 16_384:
+        raise RelayError(413, "INVALID_PAYLOAD", "Location ciphertext exceeds limit")
+
+    current = now_ms()
+    expires_at = min(max(req.expires_at, current + 60_000), current + LOCATION_TTL_MS)
+    ml = req.monitor_location
+
+    with db_tx() as conn:
+        rel = _get_active_relationship_member(conn, req.relationship_id, device["device_id"])
+        actual_role = "PRIMARY" if rel["primary_device_id"] == device["device_id"] else "SECONDARY"
+        conn.execute(
+            """
+            INSERT INTO device_locations (
+                relationship_id, device_id, device_role, ciphertext, nonce,
+                authentication_tag, ciphertext_hash, key_epoch,
+                latitude, longitude, accuracy_meters, speed_mps, bearing_deg, altitude_meters, provider,
+                captured_at, updated_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(relationship_id, device_id) DO UPDATE SET
+                device_role=excluded.device_role,
+                ciphertext=excluded.ciphertext,
+                nonce=excluded.nonce,
+                authentication_tag=excluded.authentication_tag,
+                ciphertext_hash=excluded.ciphertext_hash,
+                key_epoch=excluded.key_epoch,
+                latitude=excluded.latitude,
+                longitude=excluded.longitude,
+                accuracy_meters=excluded.accuracy_meters,
+                speed_mps=excluded.speed_mps,
+                bearing_deg=excluded.bearing_deg,
+                altitude_meters=excluded.altitude_meters,
+                provider=excluded.provider,
+                captured_at=excluded.captured_at,
+                updated_at=excluded.updated_at,
+                expires_at=excluded.expires_at
+            """,
+            (
+                req.relationship_id,
+                device["device_id"],
+                actual_role,
+                req.ciphertext,
+                req.nonce,
+                req.authentication_tag,
+                req.ciphertext_hash,
+                req.key_epoch,
+                ml.latitude if ml else None,
+                ml.longitude if ml else None,
+                ml.accuracy_meters if ml else None,
+                ml.speed_mps if ml else None,
+                ml.bearing_deg if ml else None,
+                ml.altitude_meters if ml else None,
+                ml.provider[:32] if ml else None,
+                req.captured_at,
+                current,
+                expires_at,
+            ),
+        )
+        saved = conn.execute(
+            "SELECT * FROM device_locations WHERE relationship_id = ? AND device_id = ?",
+            (req.relationship_id, device["device_id"]),
+        ).fetchone()
+
+    wire_loc = _location_row_to_dto(saved, include_monitor=False)
+    await ws_hub.push_location_to_peer(req.relationship_id, actual_role, wire_loc)
+    if ml:
+        await monitor_hub.broadcast(
+            {
+                "type": "LOCATION",
+                "relationship_id": req.relationship_id,
+                "device_role": actual_role,
+                "latitude": ml.latitude,
+                "longitude": ml.longitude,
+                "accuracy_meters": ml.accuracy_meters,
+                "speed_mps": ml.speed_mps,
+                "captured_at": req.captured_at,
+                "timestamp": current,
+            }
+        )
+    return {
+        "relationship_id": req.relationship_id,
+        "device_role": actual_role,
+        "updated_at": current,
+        "expires_at": expires_at,
+    }
+
+
+@app.get("/v1/location")
+async def get_latest_locations(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    device = authenticate_headers(dict(request.headers), "GET", "/v1/location", b"")
+    rel_id = relationship_id or device["relationship_id"]
+    if not rel_id:
+        raise RelayError(400, "INVALID_EVENT", "Missing relationship_id")
+
+    current = now_ms()
+    with db_tx() as conn:
+        _get_active_relationship_member(conn, rel_id, device["device_id"])
+        rows = conn.execute(
+            """
+            SELECT relationship_id, device_id, device_role, key_epoch, ciphertext, nonce,
+                   authentication_tag, ciphertext_hash, captured_at, expires_at
+            FROM device_locations
+            WHERE relationship_id = ? AND expires_at > ?
+            """,
+            (rel_id, current),
+        ).fetchall()
+
+    return {
+        "relationship_id": rel_id,
+        "locations": [_location_row_to_dto(r, include_monitor=False) for r in rows],
+        "server_time": current,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3363,6 +4153,8 @@ async def upload_encrypted_media(media_id: str, request: Request):
                     expires_at,
                 ),
             )
+            _prune_remote_ready_media_conn(conn, rel_id, REMOTE_MAX_READY_BLOBS)
+            _enforce_media_disk_budget_conn(conn)
 
     if error_reason:
         await ws_hub.push_media_frame_to_role(rel_id, "SECONDARY", "MEDIA_FAILED", event_id=media_id)
@@ -3463,7 +4255,18 @@ async def download_encrypted_media(
     if not blob_file.exists():
         raise RelayError(404, "INVALID_EVENT", "Media blob missing on relay")
 
-    payload = blob_file.read_bytes()
+    # Shorten remaining expiry after Secondary downloads to auto-offload fulfilled transfer blobs quickly.
+    if device["role"] == "SECONDARY":
+        with db_tx() as conn:
+            conn.execute(
+                """
+                UPDATE remote_media_requests
+                SET expires_at = MIN(expires_at, ?)
+                WHERE relationship_id = ? AND media_id = ?
+                """,
+                (current + FULFILLED_MEDIA_GRACE_MS, rel_id, media_id),
+            )
+
     safe_name = (row["file_name"] or f"media_{media_id}").encode("ascii", "replace").decode("ascii")
     safe_mime = (row["mime_type"] or "application/octet-stream").encode("ascii", "replace").decode("ascii")
     headers = {
@@ -3474,7 +4277,7 @@ async def download_encrypted_media(
         "X-Media-Mime": safe_mime,
         "X-Media-Name": safe_name,
     }
-    return Response(content=payload, media_type="application/octet-stream", headers=headers)
+    return FileResponse(path=str(blob_file), media_type="application/octet-stream", headers=headers)
 
 
 # ---------------------------------------------------------------------------
@@ -3686,7 +4489,7 @@ async def upload_secondary_encrypted_media(media_id: str, request: Request):
     error_reason = h.get("x-media-error", "").strip()[:240]
 
     current = now_ms()
-    expires_at = current + (30 * 24 * 3_600_000)
+    expires_at = current + SECONDARY_MEDIA_TTL_MS
 
     with db_tx() as conn:
         rel = _get_active_relationship_member(conn, rel_id, device["device_id"])
@@ -3759,6 +4562,8 @@ async def upload_secondary_encrypted_media(media_id: str, request: Request):
             """,
             (current, mime_type, file_name, len(raw), rel_id, media_id),
         )
+        _prune_secondary_media_conn(conn, rel_id, SECONDARY_MAX_MEDIA_BLOBS)
+        _enforce_media_disk_budget_conn(conn)
 
     log = record_traffic_event(
         direction="SECONDARY -> PYTHON",
@@ -3799,7 +4604,7 @@ async def upload_monitor_media_copy(media_id: str, request: Request):
     error_reason = h.get("x-media-error", "").strip()[:240]
 
     current = now_ms()
-    expires_at = current + (7 * 24 * 3_600_000)
+    expires_at = current + MONITOR_MEDIA_TTL_MS
 
     error_handled = False
     with db_tx() as conn:
@@ -3888,6 +4693,8 @@ async def upload_monitor_media_copy(media_id: str, request: Request):
             """,
             (current, mime_type, file_name, len(raw), rel_id, media_id),
         )
+        _prune_monitor_media_conn(conn, rel_id, device_role, MONITOR_MAX_MEDIA_BLOBS_PER_ROLE)
+        _enforce_media_disk_budget_conn(conn)
 
     log = record_traffic_event(
         direction=f"{device_role} -> PYTHON",
@@ -3957,7 +4764,6 @@ async def download_secondary_encrypted_media(
     if not blob_file.exists():
         raise RelayError(404, "INVALID_EVENT", "Backup media blob missing on relay")
 
-    payload = blob_file.read_bytes()
     safe_name = (row["file_name"] or f"media_{media_id}").encode("ascii", "replace").decode("ascii")
     safe_mime = (row["mime_type"] or "application/octet-stream").encode("ascii", "replace").decode("ascii")
     headers = {
@@ -3968,7 +4774,7 @@ async def download_secondary_encrypted_media(
         "X-Media-Mime": safe_mime,
         "X-Media-Name": safe_name,
     }
-    return Response(content=payload, media_type="application/octet-stream", headers=headers)
+    return FileResponse(path=str(blob_file), media_type="application/octet-stream", headers=headers)
 
 
 # ---------------------------------------------------------------------------
@@ -4650,20 +5456,29 @@ def _query_monitor_overview() -> dict[str, Any]:
             """
             SELECT
                 (SELECT COUNT(*) FROM device_relationships WHERE status = 'ACTIVE') AS active_rels,
-                (SELECT COUNT(*) FROM encrypted_events WHERE expires_at > ?) AS primary_total,
+                (
+                    (SELECT COUNT(*) FROM encrypted_events WHERE expires_at > ?)
+                    + (SELECT COUNT(*) FROM monitor_recent_events WHERE expires_at > ?)
+                ) AS primary_total,
                 (SELECT COUNT(*) FROM encrypted_events WHERE status = 'SERVER_ACCEPTED' AND expires_at > ?) AS primary_pending,
-                (SELECT COUNT(*) FROM encrypted_events WHERE status = 'DEVICE_RECEIVED' AND expires_at > ?) AS primary_delivered,
+                (SELECT COUNT(*) FROM monitor_recent_events WHERE expires_at > ?) AS primary_delivered,
                 (SELECT COUNT(*) FROM secondary_shared_events WHERE expires_at > ?) AS secondary_archived,
                 (SELECT COUNT(*) FROM monitor_media_blobs WHERE expires_at > ?) AS media_cached_count,
-                (SELECT COUNT(*) FROM reply_commands WHERE expires_at > ?) AS replies_total
+                (SELECT COUNT(*) FROM reply_commands WHERE expires_at > ?) AS replies_total,
+                (SELECT COUNT(*) FROM device_locations WHERE expires_at > ?) AS active_locations
             """,
-            (current, current, current, current, current, current),
+            (current, current, current, current, current, current, current, current),
         ).fetchone()
+    db_bytes, media_bytes = _compute_storage_stats()
+    metrics_dict = dict(counts) if counts else {}
+    metrics_dict["offloaded_events_total"] = maintenance_stats["offloaded_events_total"]
+    metrics_dict["db_size_bytes"] = db_bytes
+    metrics_dict["media_disk_bytes"] = media_bytes
 
     return {
         "server_time": current,
         "active_ws_connections": ws_hub.active_count(),
-        "metrics": dict(counts) if counts else {},
+        "metrics": metrics_dict,
         "relationships": [
             {
                 "relationship_id": r["relationship_id"],
@@ -4808,29 +5623,58 @@ async def monitor_feed(
     with db_tx() as conn:
         if source_role in ("ALL", "PRIMARY"):
             p_sql = """
-                SELECT e.event_id, e.relationship_id, e.source_device_id, e.destination_device_id,
-                       e.sequence_number, e.payload_type, e.status, e.created_at, e.accepted_at,
-                       e.recipient_received_at, e.expires_at, e.ciphertext_hash,
-                       e.monitor_title, e.monitor_body, e.monitor_source_package, e.monitor_source_app_name,
-                       e.monitor_source_category,
-                       e.monitor_captured_at, e.monitor_calendar_start_at, e.monitor_calendar_end_at,
-                       e.monitor_calendar_location, e.monitor_priority,
-                       e.monitor_call_number, e.monitor_call_contact_name, e.monitor_call_type,
-                       e.monitor_call_duration_seconds, e.monitor_extra_json,
-                       ds.device_name AS source_device_name,
-                       dd.device_name AS destination_device_name
-                FROM encrypted_events e
-                LEFT JOIN devices ds ON ds.device_id = e.source_device_id
-                LEFT JOIN devices dd ON dd.device_id = e.destination_device_id
-                WHERE e.expires_at > ?
+                SELECT * FROM (
+                    SELECT e.event_id, e.relationship_id, e.source_device_id, e.destination_device_id,
+                           e.sequence_number, e.payload_type, e.status, e.created_at, e.accepted_at,
+                           e.recipient_received_at, e.expires_at, e.ciphertext_hash,
+                           e.monitor_title, e.monitor_body, e.monitor_source_package, e.monitor_source_app_name,
+                           e.monitor_source_category,
+                           e.monitor_captured_at, e.monitor_calendar_start_at, e.monitor_calendar_end_at,
+                           e.monitor_calendar_location, e.monitor_priority,
+                           e.monitor_call_number, e.monitor_call_contact_name, e.monitor_call_type,
+                           e.monitor_call_duration_seconds, e.monitor_extra_json,
+                           ds.device_name AS source_device_name,
+                           dd.device_name AS destination_device_name
+                    FROM encrypted_events e
+                    LEFT JOIN devices ds ON ds.device_id = e.source_device_id
+                    LEFT JOIN devices dd ON dd.device_id = e.destination_device_id
+                    WHERE e.expires_at > ? {rel_clause_e}
+
+                    UNION ALL
+
+                    SELECT m.event_id, m.relationship_id, m.source_device_id, m.destination_device_id,
+                           m.sequence_number, m.payload_type, m.status, m.created_at, m.accepted_at,
+                           m.recipient_received_at, m.expires_at, m.ciphertext_hash,
+                           m.monitor_title, m.monitor_body, m.monitor_source_package, m.monitor_source_app_name,
+                           m.monitor_source_category,
+                           m.monitor_captured_at, m.monitor_calendar_start_at, m.monitor_calendar_end_at,
+                           m.monitor_calendar_location, m.monitor_priority,
+                           m.monitor_call_number, m.monitor_call_contact_name, m.monitor_call_type,
+                           m.monitor_call_duration_seconds, m.monitor_extra_json,
+                           ds.device_name AS source_device_name,
+                           dd.device_name AS destination_device_name
+                    FROM monitor_recent_events m
+                    LEFT JOIN devices ds ON ds.device_id = m.source_device_id
+                    LEFT JOIN devices dd ON dd.device_id = m.destination_device_id
+                    WHERE m.expires_at > ? {rel_clause_m}
+                )
+                ORDER BY accepted_at DESC LIMIT ?
             """
             p_params: list[Any] = [current]
+            rel_clause_e = ""
+            rel_clause_m = ""
             if rel_filter:
-                p_sql += " AND e.relationship_id = ?"
+                rel_clause_e = "AND e.relationship_id = ?"
+                rel_clause_m = "AND m.relationship_id = ?"
                 p_params.append(rel_filter)
-            p_sql += " ORDER BY e.accepted_at DESC LIMIT ?"
+            p_params.append(current)
+            if rel_filter:
+                p_params.append(rel_filter)
             p_params.append(limit)
-            p_rows = conn.execute(p_sql, tuple(p_params)).fetchall()
+            p_rows = conn.execute(
+                p_sql.format(rel_clause_e=rel_clause_e, rel_clause_m=rel_clause_m),
+                tuple(p_params),
+            ).fetchall()
             items.extend(_row_to_monitor_item(r, "PRIMARY_TO_SECONDARY") for r in p_rows)
 
         if source_role in ("ALL", "SECONDARY"):
@@ -4999,21 +5843,43 @@ async def monitor_call_logs(
     with db_tx() as conn:
         if source_role in ("ALL", "PRIMARY"):
             p_sql = """
-                SELECT e.relationship_id, e.source_device_id, e.accepted_at,
-                       e.monitor_title, e.monitor_body, e.monitor_captured_at,
-                       e.monitor_call_number, e.monitor_call_contact_name, e.monitor_call_type,
-                       e.monitor_call_duration_seconds, e.monitor_extra_json,
-                       ds.device_name AS source_device_name
-                FROM encrypted_events e
-                LEFT JOIN devices ds ON ds.device_id = e.source_device_id
-                WHERE e.payload_type = 'CALL_LOG' AND e.expires_at > ?
+                SELECT * FROM (
+                    SELECT e.relationship_id, e.source_device_id, e.accepted_at,
+                           e.monitor_title, e.monitor_body, e.monitor_captured_at,
+                           e.monitor_call_number, e.monitor_call_contact_name, e.monitor_call_type,
+                           e.monitor_call_duration_seconds, e.monitor_extra_json,
+                           ds.device_name AS source_device_name
+                    FROM encrypted_events e
+                    LEFT JOIN devices ds ON ds.device_id = e.source_device_id
+                    WHERE e.payload_type = 'CALL_LOG' AND e.expires_at > ? {rel_e}
+
+                    UNION ALL
+
+                    SELECT m.relationship_id, m.source_device_id, m.accepted_at,
+                           m.monitor_title, m.monitor_body, m.monitor_captured_at,
+                           m.monitor_call_number, m.monitor_call_contact_name, m.monitor_call_type,
+                           m.monitor_call_duration_seconds, m.monitor_extra_json,
+                           ds.device_name AS source_device_name
+                    FROM monitor_recent_events m
+                    LEFT JOIN devices ds ON ds.device_id = m.source_device_id
+                    WHERE m.payload_type = 'CALL_LOG' AND m.expires_at > ? {rel_m}
+                )
+                ORDER BY accepted_at DESC LIMIT 200
             """
             p_params: list[Any] = [current]
+            rel_e = ""
+            rel_m = ""
             if rel_filter:
-                p_sql += " AND e.relationship_id = ?"
+                rel_e = "AND e.relationship_id = ?"
+                rel_m = "AND m.relationship_id = ?"
                 p_params.append(rel_filter)
-            p_sql += " ORDER BY e.accepted_at DESC LIMIT 200"
-            _ingest_db_rows(conn.execute(p_sql, tuple(p_params)).fetchall(), "PRIMARY")
+            p_params.append(current)
+            if rel_filter:
+                p_params.append(rel_filter)
+            _ingest_db_rows(
+                conn.execute(p_sql.format(rel_e=rel_e, rel_m=rel_m), tuple(p_params)).fetchall(),
+                "PRIMARY",
+            )
 
         if source_role in ("ALL", "SECONDARY"):
             s_sql = """
@@ -5423,11 +6289,10 @@ async def monitor_download_media(
     if not blob_file.exists():
         raise RelayError(404, "INVALID_EVENT", "Media file missing on server")
 
-    payload = blob_file.read_bytes()
     safe_name = (row["file_name"] or f"media_{media_id}").replace('"', "_").encode("ascii", "replace").decode("ascii")
     mime_type = (row["mime_type"] or "application/octet-stream").strip()
-    return Response(
-        content=payload,
+    return FileResponse(
+        path=str(blob_file),
         media_type=mime_type,
         headers={
             "Content-Disposition": f'{disposition}; filename="{safe_name}"',
@@ -5435,6 +6300,36 @@ async def monitor_download_media(
             "X-Media-Name": safe_name,
         },
     )
+
+
+@app.get("/v1/monitor/locations")
+async def monitor_locations(
+    request: Request,
+    relationship_id: str | None = Query(default=None),
+):
+    monitor_auth.validate_request(request)
+    current = now_ms()
+    rel_filter = relationship_id.strip() if relationship_id else None
+    with db_tx() as conn:
+        sql = """
+            SELECT l.relationship_id, l.device_id, l.device_role, l.latitude, l.longitude,
+                   l.accuracy_meters, l.speed_mps, l.bearing_deg, l.altitude_meters,
+                   l.provider, l.captured_at, l.updated_at, d.device_name
+            FROM device_locations l
+            LEFT JOIN devices d ON d.device_id = l.device_id
+            WHERE l.expires_at > ?
+        """
+        params: list[Any] = [current]
+        if rel_filter:
+            sql += " AND l.relationship_id = ?"
+            params.append(rel_filter)
+        sql += " ORDER BY l.updated_at DESC LIMIT 20"
+        rows = conn.execute(sql, tuple(params)).fetchall()
+
+    return {
+        "locations": [dict(r) for r in rows],
+        "server_time": current,
+    }
 
 
 @app.get("/v1/monitor/traffic")
@@ -6544,7 +7439,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
         <div class="kpi-card">
           <div>
             <div class="kpi-label">Cached Media</div>
-            <div class="kpi-sub">Ready for instant download</div>
+            <div class="kpi-sub" id="kpiStorageSub">Ready for instant download</div>
           </div>
           <div class="kpi-val" id="kpiMedia">0</div>
         </div>
@@ -6677,6 +7572,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
     selectedRelId: '',
     feedItems: [],
     callLogs: [],
+    locations: { PRIMARY: null, SECONDARY: null },
     mediaCatalog: { PRIMARY: { items: [], cached_count: 0, item_count: 0 }, SECONDARY: { items: [], cached_count: 0, item_count: 0 } },
     trafficLogs: [],
     phoneTab: { PRIMARY: 'notifications', SECONDARY: 'notifications' },
@@ -6720,6 +7616,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
   const kpiDeliveredSub = document.getElementById('kpiDeliveredSub');
   const kpiCalls = document.getElementById('kpiCalls');
   const kpiMedia = document.getElementById('kpiMedia');
+  const kpiStorageSub = document.getElementById('kpiStorageSub');
   const stageRelLabel = document.getElementById('stageRelLabel');
 
   const primaryDeviceName = document.getElementById('primaryDeviceName');
@@ -6927,7 +7824,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
 
   relSelect.addEventListener('change', async () => {
     state.selectedRelId = relSelect.value;
-    await Promise.all([loadFeed(), loadCallLogs(), loadAllMediaCatalogs()]);
+    await Promise.all([loadFeed(), loadCallLogs(), loadAllMediaCatalogs(), loadLocations()]);
     renderAll();
   });
 
@@ -6967,7 +7864,7 @@ MONITOR_HTML = r"""<!DOCTYPE html>
 
   async function refreshAll() {
     await loadOverview();
-    await Promise.all([loadFeed(), loadCallLogs(), loadTraffic(), loadAllMediaCatalogs()]);
+    await Promise.all([loadFeed(), loadCallLogs(), loadTraffic(), loadAllMediaCatalogs(), loadLocations()]);
     renderAll();
   }
 
@@ -7023,6 +7920,20 @@ MONITOR_HTML = r"""<!DOCTYPE html>
     await Promise.all([loadMediaCatalog('PRIMARY'), loadMediaCatalog('SECONDARY')]);
   }
 
+  async function loadLocations() {
+    state.locations = { PRIMARY: null, SECONDARY: null };
+    if (!state.selectedRelId) return;
+    const params = new URLSearchParams({ relationship_id: state.selectedRelId });
+    const resp = await apiFetch('/v1/monitor/locations?' + params.toString());
+    if (!resp.ok) return;
+    const data = await resp.json();
+    for (const loc of (data.locations || [])) {
+      if (loc.device_role === 'PRIMARY' || loc.device_role === 'SECONDARY') {
+        state.locations[loc.device_role] = loc;
+      }
+    }
+  }
+
   function currentRel() {
     const rels = (state.overview && state.overview.relationships) || [];
     return rels.find(r => r.relationship_id === state.selectedRelId) || null;
@@ -7036,8 +7947,11 @@ MONITOR_HTML = r"""<!DOCTYPE html>
     kpiRels.textContent = m.active_rels ?? 0;
     kpiSocketsSub.textContent = (ov.active_ws_connections ?? 0) + ' live sockets';
     kpiNotifs.textContent = totalNotifs;
-    kpiDeliveredSub.textContent = (m.primary_delivered || 0) + ' delivered · ' + (m.replies_total || 0) + ' replies';
+    kpiDeliveredSub.textContent = (m.primary_delivered || 0) + ' delivered · ' + (m.replies_total || 0) + ' replies · ' + (m.offloaded_events_total || 0) + ' offloaded';
     kpiMedia.textContent = m.media_cached_count ?? 0;
+    if (kpiStorageSub) {
+      kpiStorageSub.textContent = fmtBytes((m.db_size_bytes || 0) + (m.media_disk_bytes || 0)) + ' server storage';
+    }
 
     relSelect.replaceChildren();
     const rels = ov.relationships || [];
@@ -7074,14 +7988,19 @@ MONITOR_HTML = r"""<!DOCTYPE html>
     } else {
       stageRelLabel.textContent =
         'Connection ' + rel.relationship_id.slice(0, 8) + ' · Epoch ' + rel.key_epoch + ' · ' + rel.status;
+      const fmtLocSuffix = (role) => {
+        const loc = state.locations && state.locations[role];
+        if (!loc || loc.latitude === null || loc.latitude === undefined) return '';
+        return ' · ' + Number(loc.latitude).toFixed(4) + ', ' + Number(loc.longitude).toFixed(4);
+      };
       primaryDeviceName.textContent = rel.primary_name;
       primaryOnlineDot.className = 'dot ' + (rel.primary_online ? 'online' : '');
-      primarySubText.textContent = rel.primary_online ? 'Connected via WebSocket' : 'Standby / Polling';
+      primarySubText.textContent = (rel.primary_online ? 'Connected via WebSocket' : 'Standby / Polling') + fmtLocSuffix('PRIMARY');
       primaryWsState.textContent = rel.primary_online ? 'LIVE' : 'STANDBY';
 
       secondaryDeviceName.textContent = rel.secondary_name;
       secondaryOnlineDot.className = 'dot ' + (rel.secondary_online ? 'online' : '');
-      secondarySubText.textContent = rel.secondary_online ? 'Connected via WebSocket' : 'Standby / Polling';
+      secondarySubText.textContent = (rel.secondary_online ? 'Connected via WebSocket' : 'Standby / Polling') + fmtLocSuffix('SECONDARY');
       secondaryWsState.textContent = rel.secondary_online ? 'LIVE' : 'STANDBY';
     }
   }
@@ -7731,6 +8650,11 @@ MONITOR_HTML = r"""<!DOCTYPE html>
             if (state.consoleTab === 'wire') renderConsole();
           } else if (msg.type === 'DEVICE_UPDATE') {
             loadOverview().then(() => renderOverview());
+          } else if (msg.type === 'LOCATION' && (!state.selectedRelId || msg.relationship_id === state.selectedRelId)) {
+            if (msg.device_role === 'PRIMARY' || msg.device_role === 'SECONDARY') {
+              state.locations[msg.device_role] = msg;
+              renderOverview();
+            }
           } else if (msg.type === 'MEDIA_CATALOG_UPDATED' || msg.type === 'MEDIA_STATUS') {
             if (!state.selectedRelId || msg.relationship_id === state.selectedRelId) {
               const targetRole = msg.device_role === 'SECONDARY' ? 'SECONDARY' : 'PRIMARY';
